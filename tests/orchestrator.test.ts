@@ -129,7 +129,7 @@ describe('runSafetyPipeline', () => {
       expect(mockedRunPhaseB).toHaveBeenCalledTimes(1);
     });
 
-    it('passes 500ms budget to Phase B', async () => {
+    it('passes 2500ms budget to Phase B', async () => {
       mockedRunPhaseA.mockReturnValueOnce(phaseAPass());
       mockedRunPhaseB.mockResolvedValueOnce(phaseBPass());
 
@@ -138,7 +138,7 @@ describe('runSafetyPipeline', () => {
       expect(mockedRunPhaseB).toHaveBeenCalledWith(
         baseEvent,
         mockTokenSafetyChecker,
-        500,
+        2500,
         undefined,
       );
     });
@@ -153,7 +153,7 @@ describe('runSafetyPipeline', () => {
       expect(mockedRunPhaseB).toHaveBeenCalledWith(
         baseEvent,
         mockTokenSafetyChecker,
-        500,
+        2500,
         fakeAntifragile,
       );
     });
