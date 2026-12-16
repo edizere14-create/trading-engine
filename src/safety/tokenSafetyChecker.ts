@@ -3,6 +3,7 @@ import { MintLayout } from '@solana/spl-token';
 import { TokenSafetyResult } from '../core/types';
 import { bus } from '../core/eventBus';
 import { logger } from '../core/logger';
+import { getTopWalletHolder } from './holderConcentration';
 
 // Cache results to avoid duplicate RPC calls
 const CACHE_TTL_MS = 300_000; // 5 minutes
@@ -245,15 +246,20 @@ export class TokenSafetyChecker {
     };
   }
 
+  /**
+   * Largest wallet holder as a fraction of supply. Pool vaults, bonding curves and burn
+   * addresses are not counted (see holderConcentration.ts); a failed lookup throws.
+   */
   private async getTopHolderConcentration(connection: Connection, tokenCA: string, totalSupply: bigint): Promise<number> {
     if (totalSupply === 0n) return 0;
-    const mintPubkey = new PublicKey(tokenCA);
-
-    const largest = await connection.getTokenLargestAccounts(mintPubkey);
-    const top = largest.value[0];
-    if (!top) return 0;
-
-    return Number(BigInt(top.amount) * 10000n / totalSupply) / 10000;
+    const top = await getTopWalletHolder(connection, new PublicKey(tokenCA), totalSupply);
+    logger.debug('[Safety] Top wallet holder', {
+      tokenCA,
+      topPct: top.pct,
+      topOwner: top.owner,
+      excludedPoolPct: top.excludedPct,
+    });
+    return top.pct;
   }
 
   private cleanupCache(): void {
