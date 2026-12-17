@@ -8,10 +8,10 @@
  *
  * If Phase A passes, Phase B runs (mintAuthority, freezeAuthority,
  * holderConcentration, lpLock, honeypot, deployerBlacklist) with a
- * 500ms parallel budget enforced internally.
+ * 2500ms parallel budget enforced internally.
  *
  * Policy decisions live here, not in the phases:
- *   - PHASE_B_BUDGET_MS = 500: tunable from soak data without touching
+ *   - PHASE_B_BUDGET_MS = 2500: tunable from soak data without touching
  *     Phase B's mechanism.
  *   - Phase A failure short-circuits unconditionally. There is no
  *     "force-run Phase B anyway" mode in v2.
