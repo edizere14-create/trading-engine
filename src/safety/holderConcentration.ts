@@ -45,6 +45,30 @@ export interface TopHolder {
   owner: string | null;
   /** Share of supply sitting in skipped pool, curve and burn accounts (0 to 1). */
   excludedPct: number;
+  /** The largest accounts as listed by the RPC (up to 5), for diagnosing a rejection. */
+  largest?: HolderSummary[];
+  /** Slot the RPC read the largest accounts at, when it reports one. */
+  slot?: number;
+}
+
+/** One listed account, for logs. pct is a fraction of supply. */
+export interface HolderSummary {
+  owner: string;
+  /** Program that owns the owner account; 'no-account' when the owner account was not found. */
+  ownerProgram: string;
+  pct: number;
+  excluded: boolean;
+}
+
+/** Pure: describe the first `limit` accounts for a log line. */
+export function summariseHolders(accounts: HolderAccount[], totalSupply: bigint, limit = 5): HolderSummary[] {
+  if (totalSupply <= 0n) return [];
+  return accounts.slice(0, limit).map((a) => ({
+    owner: a.owner,
+    ownerProgram: a.ownerProgram ?? 'no-account',
+    pct: Number((BigInt(a.amount) * 10000n) / totalSupply) / 10000,
+    excluded: isExcludedHolder(a),
+  }));
 }
 
 export function isExcludedHolder(h: Pick<HolderAccount, 'owner' | 'ownerProgram'>): boolean {
@@ -110,5 +134,9 @@ export async function getTopWalletHolder(
     owner: owners[i],
     ownerProgram: programByOwner.get(owners[i]),
   }));
-  return pickTopHolder(accounts, totalSupply);
+  return {
+    ...pickTopHolder(accounts, totalSupply),
+    largest: summariseHolders(accounts, totalSupply),
+    slot: largest.context?.slot,
+  };
 }

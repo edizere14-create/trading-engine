@@ -253,12 +253,17 @@ export class TokenSafetyChecker {
   private async getTopHolderConcentration(connection: Connection, tokenCA: string, totalSupply: bigint): Promise<number> {
     if (totalSupply === 0n) return 0;
     const top = await getTopWalletHolder(connection, new PublicKey(tokenCA), totalSupply);
-    logger.debug('[Safety] Top wallet holder', {
+    const detail = {
       tokenCA,
       topPct: top.pct,
       topOwner: top.owner,
       excludedPoolPct: top.excludedPct,
-    });
+      slot: top.slot,
+      largest: top.largest,
+    };
+    // A rejection is the case worth explaining: which accounts counted, and what owned them.
+    if (top.pct > 0.30) logger.info('[Safety] Top holder over limit', detail);
+    else logger.debug('[Safety] Top wallet holder', detail);
     return top.pct;
   }
 

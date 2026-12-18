@@ -6,8 +6,10 @@ import {
   getTopWalletHolder,
   isExcludedHolder,
   pickTopHolder,
+  summariseHolders,
 } from '../src/safety/holderConcentration';
 import { TokenSafetyChecker } from '../src/safety/tokenSafetyChecker';
+import { logger } from '../src/core/logger';
 
 jest.mock('../src/core/logger', () => ({
   logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
@@ -21,6 +23,25 @@ const acc = (amount: number, owner: string, ownerProgram?: string) => ({
   amount: String(amount),
   owner,
   ownerProgram,
+});
+
+describe('summariseHolders', () => {
+  it('describes up to the limit, marks excluded owners and names a missing owner account', () => {
+    const rows = summariseHolders(
+      [acc(750_000, 'pool', PUMPSWAP), acc(120_000, 'w', SYSTEM), acc(50_000, 'ghost', undefined), acc(1, 'x', SYSTEM)],
+      SUPPLY,
+      3,
+    );
+    expect(rows).toEqual([
+      { owner: 'pool', ownerProgram: PUMPSWAP, pct: 0.75, excluded: true },
+      { owner: 'w', ownerProgram: SYSTEM, pct: 0.12, excluded: false },
+      { owner: 'ghost', ownerProgram: 'no-account', pct: 0.05, excluded: false },
+    ]);
+  });
+
+  it('returns nothing for a non-positive supply', () => {
+    expect(summariseHolders([acc(1, 'w', SYSTEM)], 0n)).toEqual([]);
+  });
 });
 
 describe('pickTopHolder', () => {
@@ -108,7 +129,11 @@ describe('getTopWalletHolder', () => {
       ownerPrograms: { [pool]: PUMPSWAP, [whale]: SYSTEM },
     });
     const r = await getTopWalletHolder(conn, mint, SUPPLY);
-    expect(r).toEqual({ pct: 0.12, owner: whale, excludedPct: 0.75 });
+    expect(r).toMatchObject({ pct: 0.12, owner: whale, excludedPct: 0.75 });
+    expect(r.largest).toEqual([
+      { owner: pool, ownerProgram: PUMPSWAP, pct: 0.75, excluded: true },
+      { owner: whale, ownerProgram: SYSTEM, pct: 0.12, excluded: false },
+    ]);
     expect(conn.getMultipleParsedAccounts).toHaveBeenCalledTimes(1);
     expect(conn.getMultipleAccountsInfo).toHaveBeenCalledTimes(1);
   });
@@ -207,6 +232,24 @@ describe('TokenSafetyChecker holder check', () => {
   it('allows exactly 30% and blocks just above', async () => {
     expect((await build('100000', '300000').check(Keypair.generate().publicKey.toBase58())).holderConcentrationOk).toBe(true);
     expect((await build('100000', '300100').check(Keypair.generate().publicKey.toBase58())).holderConcentrationOk).toBe(false);
+  });
+
+  it('logs the accounts behind a rejection at info level, and stays quiet at debug for a pass', async () => {
+    const info = logger.info as jest.Mock;
+    const debug = logger.debug as jest.Mock;
+    info.mockClear();
+    debug.mockClear();
+    await build('300000', '400000').check(Keypair.generate().publicKey.toBase58());
+    const over = info.mock.calls.find((c) => c[0] === '[Safety] Top holder over limit');
+    expect(over).toBeDefined();
+    expect(over![1]).toMatchObject({ topPct: 0.4, topOwner: holder });
+    expect(over![1].largest).toHaveLength(2);
+    expect(over![1].largest[0]).toMatchObject({ owner: pool, ownerProgram: PUMPSWAP, excluded: true });
+
+    info.mockClear();
+    await build('750000', '120000').check(Keypair.generate().publicKey.toBase58());
+    expect(info.mock.calls.some((c) => c[0] === '[Safety] Top holder over limit')).toBe(false);
+    expect(debug.mock.calls.some((c) => c[0] === '[Safety] Top wallet holder')).toBe(true);
   });
 
   it('reads as unavailable and not safe when the owner lookup fails', async () => {
