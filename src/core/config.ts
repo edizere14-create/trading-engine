@@ -3,6 +3,7 @@ import { Connection } from '@solana/web3.js';
 import { z } from 'zod';
 import path from 'path';
 import fs from 'fs';
+import { registerSecret, registerUrlSecrets } from './redact';
 
 const envSchema = z.object({
   // Required
@@ -176,6 +177,12 @@ export const config = {
     }
 
     const env = parsed.data;
+
+    // Mask the keys inside these URLs wherever they show up in logs (redact.ts).
+    registerUrlSecrets(env.PRIMARY_RPC);
+    registerUrlSecrets(env.BACKUP_RPC);
+    registerUrlSecrets(env.SAFETY_RPC_URL);
+    registerSecret(env.HELIUS_API_KEY);
 
     if (env.PAPER_MODE === 'false' && env.LIVE_TRADING_ARMED !== 'true') {
       throw new Error('CONFIG VALIDATION FAILED:\n  PAPER_MODE=false requires LIVE_TRADING_ARMED=true.');
