@@ -128,6 +128,8 @@ export async function runPhaseB(
     holderConcentration: {
       passed: ts?.holderConcentrationOk ?? false,
       topPct: (ts?.topHolderPct ?? 0) * 100,
+      unavailable: ts?.topHolderCheckUnavailable ?? false,
+      error: ts?.topHolderCheckError,
     },
     honeypot: {
       passed: honeypotResult.passed,

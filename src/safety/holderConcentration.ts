@@ -30,6 +30,19 @@ export const BURN_OWNERS: ReadonlySet<string> = new Set([
   '11111111111111111111111111111111',
 ]);
 
+/**
+ * Accounts per getMultipleAccounts call. QuickNode's free plan rejects more than 5 with a 413
+ * ("getMultipleAccounts is limited to a 5 range"), which made every holder lookup fail on the backup
+ * endpoint. Paid providers accept far more, so small chunks only cost a few extra calls.
+ */
+export const ACCOUNT_LOOKUP_CHUNK = 5;
+
+function chunked<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
 export interface HolderAccount {
   /** Raw token amount (base units), as returned by getTokenLargestAccounts. */
   amount: string;
@@ -113,8 +126,12 @@ export async function getTopWalletHolder(
   const largest = await connection.getTokenLargestAccounts(mint);
   if (largest.value.length === 0) return { pct: 0, owner: null, excludedPct: 0 };
 
-  const tokenAccounts = await connection.getMultipleParsedAccounts(largest.value.map((l) => l.address));
-  const owners: string[] = tokenAccounts.value.map((acc, i) => {
+  const parsedChunks = await Promise.all(
+    chunked(largest.value.map((l) => l.address), ACCOUNT_LOOKUP_CHUNK).map((c) => connection.getMultipleParsedAccounts(c)),
+  );
+  const parsedAccounts = parsedChunks.flatMap((r) => r.value);
+  if (parsedAccounts.length !== largest.value.length) throw new Error('token account lookup returned wrong length');
+  const owners: string[] = parsedAccounts.map((acc, i) => {
     const data = acc?.data;
     const owner = data && typeof data === 'object' && 'parsed' in data ? data.parsed?.info?.owner : undefined;
     if (typeof owner !== 'string') {
@@ -124,7 +141,11 @@ export async function getTopWalletHolder(
   });
 
   const uniqueOwners = [...new Set(owners)];
-  const ownerInfos = await connection.getMultipleAccountsInfo(uniqueOwners.map((o) => new PublicKey(o)));
+  const ownerInfos = (
+    await Promise.all(
+      chunked(uniqueOwners.map((o) => new PublicKey(o)), ACCOUNT_LOOKUP_CHUNK).map((c) => connection.getMultipleAccountsInfo(c)),
+    )
+  ).flat();
   if (ownerInfos.length !== uniqueOwners.length) throw new Error('owner lookup returned wrong length');
   const programByOwner = new Map<string, string | undefined>();
   uniqueOwners.forEach((o, i) => programByOwner.set(o, ownerInfos[i]?.owner.toBase58()));

@@ -43,7 +43,7 @@ export class TokenSafetyChecker {
       const connection = this.connections[attempt];
       try {
         const result = await this.withTimeout(
-          this.performChecks(connection, tokenCA),
+          this.performChecks(connection, tokenCA, this.connections.filter((c) => c !== connection)),
           SAFETY_TIMEOUT_MS,
           `Safety check timed out after ${SAFETY_TIMEOUT_MS}ms`
         );
@@ -138,11 +138,16 @@ export class TokenSafetyChecker {
     return failedResult;
   }
 
-  private async performChecks(connection: Connection, tokenCA: string): Promise<TokenSafetyResult> {
+  private async performChecks(
+    connection: Connection,
+    tokenCA: string,
+    alternates: Connection[] = [],
+  ): Promise<TokenSafetyResult> {
     const reasons: string[] = [];
     let rugScore = 0;
     let topHolderPct = 0;
     let topHolderCheckUnavailable = false;
+    let topHolderCheckError: string | undefined;
     // PumpSwap migrations create pools where LP is held by the program account
     // itself, not transferable by users. For v2 (PumpSwap-only scope), all
     // graduated pools are locked-by-construction. Revisit if the engine ever
@@ -167,9 +172,28 @@ export class TokenSafetyChecker {
       rugScore += 4;
     }
 
-    // 2. Check top holder concentration
-    try {
-      topHolderPct = await this.getTopHolderConcentration(connection, tokenCA, mintInfo.totalSupply);
+    // 2. Check top holder concentration. The mint read above already worked on this connection, but
+    // providers differ on plan limits (a free plan can refuse the holder calls), so a failed lookup is
+    // retried on every other connection before the check is declared unavailable.
+    const holderConnections = [connection, ...alternates];
+    let holderMeasured = false;
+    for (let i = 0; i < holderConnections.length; i++) {
+      try {
+        topHolderPct = await this.getTopHolderConcentration(holderConnections[i], tokenCA, mintInfo.totalSupply);
+        holderMeasured = true;
+        topHolderCheckError = undefined;
+        break;
+      } catch (err) {
+        topHolderCheckError = (err instanceof Error ? err.message : String(err)).slice(0, 300);
+        logger.warn('[Safety] Top-holder lookup failed on a connection', {
+          tokenCA,
+          connection: i + 1,
+          of: holderConnections.length,
+          error: topHolderCheckError,
+        });
+      }
+    }
+    if (holderMeasured) {
       if (topHolderPct > 0.50) {
         reasons.push(`TOP_HOLDER_CONCENTRATION ${(topHolderPct * 100).toFixed(0)}% — extreme`);
         rugScore += 3;
@@ -179,11 +203,11 @@ export class TokenSafetyChecker {
       } else if (topHolderPct > 0.20) {
         rugScore += 1;
       }
-    } catch (err) {
+    } else {
       topHolderCheckUnavailable = true;
       logger.warn('[Safety] Top-holder concentration unavailable — continuing with partial safety check', {
         tokenCA,
-        error: err instanceof Error ? err.message : String(err),
+        error: topHolderCheckError,
       });
     }
 
@@ -191,7 +215,7 @@ export class TokenSafetyChecker {
     const isSafe = rugScore <= 5 && !isHoneypot && !topHolderCheckUnavailable && holderConcentrationOk;
 
     if (topHolderCheckUnavailable) {
-      reasons.push('TOP_HOLDER_CHECK_UNAVAILABLE — provider plan/rate limit prevented concentration scan');
+      reasons.push(`TOP_HOLDER_CHECK_UNAVAILABLE — ${topHolderCheckError ?? 'holder lookup failed'}`);
     }
 
     return {
@@ -206,6 +230,7 @@ export class TokenSafetyChecker {
       freezeAuthRevoked,
       isHoneypot,
       topHolderCheckUnavailable,
+      topHolderCheckError,
       checkedAt: new Date(),
     };
   }

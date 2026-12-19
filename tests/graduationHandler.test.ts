@@ -151,6 +151,32 @@ describe('GraduationHandler', () => {
       expect(blockedEvents[0].reasons[0]).toBe('HONEYPOT_INDEX_LAG — sellability check failed');
     });
 
+    it('says the holder check was unavailable, not that the top holder read 0%', async () => {
+      mockedRunSafetyPipeline.mockResolvedValueOnce({
+        passed: false,
+        failedPhase: 'B',
+        phaseA: { passed: true, trace: {}, durationMs: 1 },
+        phaseB: {
+          passed: false,
+          failedCheck: 'holderConcentration',
+          trace: {
+            lpLock: { passed: true, locked: true },
+            mintAuthority: { passed: true, revoked: true },
+            freezeAuthority: { passed: true, revoked: true },
+            holderConcentration: { passed: false, topPct: 0, unavailable: true, error: '413 Request Entity Too Large' },
+            honeypot: { passed: true, classification: 'CLEAN' },
+            deployerBlacklist: { passed: true },
+          },
+          durationMs: 250,
+        },
+        trace: {},
+        durationMs: 260,
+      });
+      await new GraduationHandler(mockTokenSafetyChecker).handle(baseEvent);
+      expect(blockedEvents[0].reasons[0]).toBe('TOP_HOLDER_CHECK_UNAVAILABLE — 413 Request Entity Too Large');
+      expect(blockedEvents[0].reasons[0]).not.toContain('0%');
+    });
+
     it('emits SCAMMY_NAME reason on scammyName fail', async () => {
       mockedRunSafetyPipeline.mockResolvedValueOnce({
         passed: false,

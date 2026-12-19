@@ -169,6 +169,10 @@ function formatReason(result: SafetyPipelineResult): string {
       case 'freezeAuthority':
         return 'FREEZE_AUTHORITY_ACTIVE — deployer can freeze accounts';
       case 'holderConcentration':
+        // A failed lookup leaves topPct at its 0 default: say it was not measured, not that it read 0%.
+        if (trace.holderConcentration.unavailable) {
+          return `TOP_HOLDER_CHECK_UNAVAILABLE — ${trace.holderConcentration.error ?? 'holder lookup failed'}`;
+        }
         return `TOP_HOLDER_CONCENTRATION ${trace.holderConcentration.topPct.toFixed(0)}% — above 30% threshold`;
       case 'lpLock':
         return 'LP_NOT_LOCKED — liquidity provider can withdraw';

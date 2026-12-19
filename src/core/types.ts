@@ -89,7 +89,7 @@ export interface SafetyCheckTrace {
   freezeAuthority:      { passed: boolean; revoked: boolean };
   lpLock:               { passed: boolean; locked: boolean; lockDurationDays?: number; unavailable?: boolean };
   /** Top holder share is tracked as a percentage (0-100), not a fraction. */
-  holderConcentration:  { passed: boolean; topPct: number; unavailable?: boolean };
+  holderConcentration:  { passed: boolean; topPct: number; unavailable?: boolean; error?: string };
   scammyName:           { passed: boolean };
   deployerBlacklist:    { passed: boolean };
   honeypot:             { passed: boolean; classification: HoneypotClassification; sellQuoteSlippagePct?: number };
@@ -354,6 +354,7 @@ export interface TokenSafetyResult {
   isHoneypot: boolean;
   safetyUnavailable?: boolean;  // true when check failed — result is a blind pass
   topHolderCheckUnavailable?: boolean;  // true when holder scan failed — concentration not measured
+  topHolderCheckError?: string;         // why the holder scan failed (last error), when unavailable
   checkedAt: Date;
 }
 

@@ -119,6 +119,18 @@ describe('runPhaseB', () => {
       expect(result.trace.holderConcentration.topPct).toBe(45);
     });
 
+    it('carries an unavailable holder scan and its error into the trace', async () => {
+      const checker = makeChecker(cleanTokenSafetyResult({
+        topHolderPct: 0,
+        holderConcentrationOk: false,
+        topHolderCheckUnavailable: true,
+        topHolderCheckError: 'boom',
+      }));
+      const result = await runPhaseB(baseEvent, checker, BUDGET_MS);
+      expect(result.failedCheck).toBe('holderConcentration');
+      expect(result.trace.holderConcentration).toMatchObject({ passed: false, unavailable: true, error: 'boom' });
+    });
+
     it('fails on honeypot UNCONFIRMED', async () => {
       const checker = makeChecker(cleanTokenSafetyResult());
       mockedHoneypot.mockResolvedValueOnce({
