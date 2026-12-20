@@ -121,6 +121,27 @@ describe('DataSync isolation guard', () => {
       expect(fs.readFileSync(TRADES, 'utf8')).toBe('[{"local":"staging trade"}]');
     });
 
+    // The ids must match in full. A prefix, a suffix, a substring, a list or a pattern is not a match.
+    it.each([
+      ['actual id extends the allowed one (prefix)', 'srv-prod', 'srv-prod-staging'],
+      ['allowed id extends the actual one', 'srv-prod-staging', 'srv-prod'],
+      ['allowed id is only a prefix of the actual id', 'srv-pro', 'srv-prod'],
+      ['allowed id is only a suffix of the actual id', 'prod', 'srv-prod'],
+      ['allowed id is only a substring of the actual id', 'v-pro', 'srv-prod'],
+      ['allowed value is a list containing the actual id', 'srv-prod,srv-staging', 'srv-staging'],
+      ['allowed value is a wildcard', '*', 'srv-staging'],
+      ['allowed value is a regular expression', 'srv-.*', 'srv-staging'],
+      ['whitespace inside the id', 'srv- prod', 'srv-prod'],
+    ])('exact match only: %s', async (_n, allowed, actual) => {
+      const calls = fakeSupabase();
+      const sync = configure({ ...CREDS, DATA_SYNC_ALLOW_SERVICE: allowed, RENDER_SERVICE_ID: actual });
+
+      expect(sync.enabled).toBe(false);
+      await sync.restore();
+      await sync.syncChanged();
+      expect(calls).toHaveLength(0);
+    });
+
     it('the blocked-restore warning names both ids so a mistake is easy to spot', async () => {
       fakeSupabase();
       const warn = jest.spyOn(logger, 'warn').mockImplementation(() => logger);
