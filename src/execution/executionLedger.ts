@@ -160,6 +160,26 @@ interface LedgerFile {
   entries: Record<string, LedgerEntry>;
 }
 
+const LEDGER_STATES: ReadonlySet<string> = new Set(['INTENT','SIGNED','SUBMITTED','CONFIRMED','VERIFIED','FAILED','UNCERTAIN','ORPHAN','RESOLVED']);
+
+function validateEntryShape(id: string, e: unknown): string | null {
+  if (!e || typeof e !== 'object') return 'not an object';
+  const x = e as Record<string, unknown>;
+  if (x.id !== id) return 'id does not match its key';
+  if (x.kind !== 'BUY' && x.kind !== 'SELL' && x.kind !== 'ORPHAN') return 'unknown kind';
+  if (typeof x.state !== 'string' || !LEDGER_STATES.has(x.state)) return 'unknown state';
+  if (typeof x.tokenMint !== 'string' || !x.tokenMint) return 'missing token mint';
+  if (typeof x.rawAmount !== 'string' || !/^[0-9]+$/.test(x.rawAmount)) return 'rawAmount is not a base-unit digit string';
+  if (typeof x.decimals !== 'number' || !Number.isInteger(x.decimals)) return 'decimals is not an integer';
+  if (typeof x.tokenProgram !== 'string') return 'missing token program';
+  if (!Array.isArray(x.history)) return 'missing history';
+  if (x.fill !== null && x.fill !== undefined) {
+    const f = x.fill as Record<string, unknown>;
+    if (typeof f.tokenRaw !== 'string' || !/^[0-9]+$/.test(f.tokenRaw)) return 'fill.tokenRaw is not a base-unit digit string';
+  }
+  return null;
+}
+
 export class ExecutionLedger {
   private entries = new Map<string, LedgerEntry>();
   private readonly now: () => Date;
@@ -193,7 +213,11 @@ export class ExecutionLedger {
     if (!parsed || parsed.version !== 1 || typeof parsed.entries !== 'object' || parsed.entries === null) {
       throw new LedgerError('CORRUPT', 'execution ledger has an unexpected format');
     }
-    for (const [id, entry] of Object.entries(parsed.entries)) this.entries.set(id, entry);
+    for (const [id, entry] of Object.entries(parsed.entries)) {
+      const problem = validateEntryShape(id, entry);
+      if (problem) throw new LedgerError('CORRUPT', `execution ledger entry ${id} is invalid: ${problem}`);
+      this.entries.set(id, entry);
+    }
   }
 
   private persist(): void {
@@ -275,6 +299,20 @@ export class ExecutionLedger {
     return bought > sold ? bought - sold : 0n;
   }
 
+  /**
+   * Tokens of a mint that the ledger accounts for: verified BUY fills minus verified SELL fills.
+   * Used as evidence when deciding whether the wallet holds anything the ledger cannot explain.
+   */
+  heldByMint(tokenMint: string): bigint {
+    let held = 0n;
+    for (const e of this.entries.values()) {
+      if (e.tokenMint !== tokenMint || e.state !== 'VERIFIED' || !e.fill) continue;
+      if (e.kind === 'BUY') held += BigInt(e.fill.tokenRaw);
+      if (e.kind === 'SELL') held -= BigInt(e.fill.tokenRaw);
+    }
+    return held > 0n ? held : 0n;
+  }
+
   // ── mutations ───────────────────────────────────────────
 
   /** Create a durable INTENT. Throws DUPLICATE if an equivalent order is already in flight or unresolved. */
@@ -337,6 +375,17 @@ export class ExecutionLedger {
     const signature = patch.signature ?? current.signature;
     if (to === 'SIGNED' && !signature) {
       throw new LedgerError('MISSING_EVIDENCE', 'SIGNED requires the transaction signature');
+    }
+    if (to === 'SIGNED' && current.kind === 'SELL') {
+      // Never let a SELL be broadcast without the data needed to verify it afterwards.
+      const minOut = patch.minOutLamports ?? current.minOutLamports;
+      const before = patch.balanceBeforeRaw ?? current.balanceBeforeRaw;
+      if (!minOut || !/^[0-9]+$/.test(minOut) || BigInt(minOut) <= 0n) {
+        throw new LedgerError('MISSING_EVIDENCE', 'a SELL requires a positive minimum-output (lamports) before signing');
+      }
+      if (before === null || before === undefined || !/^[0-9]+$/.test(before)) {
+        throw new LedgerError('MISSING_EVIDENCE', 'a SELL requires the wallet balance before the order');
+      }
     }
     if (to === 'VERIFIED' && (!patch.fill || !(patch.confirmation ?? current.confirmation))) {
       throw new LedgerError('MISSING_EVIDENCE', 'VERIFIED requires both a fill record and confirmation info');
@@ -410,6 +459,23 @@ export class ExecutionLedger {
       note: operatorNote,
       confirmation: { evidence: 'OPERATOR', status: 'resolved', checkedAt: this.now().toISOString() },
     });
+  }
+
+  /**
+   * Explicit human decision on an UNCERTAIN order. This is the only way to resolve one without
+   * automated chain evidence, so it requires a written note and is recorded as OPERATOR evidence.
+   */
+  operatorResolveUncertain(
+    id: string,
+    decision: { outcome: 'FAILED'; note: string } | { outcome: 'VERIFIED'; note: string; fill: FillRecord }
+  ): LedgerEntry {
+    const current = this.entries.get(id);
+    if (!current || (current.kind !== 'BUY' && current.kind !== 'SELL')) throw new LedgerError('NOT_FOUND', `order ${id} not found`);
+    if (current.state !== 'UNCERTAIN') throw new LedgerError('ILLEGAL_TRANSITION', `order ${id} is ${current.state}, not UNCERTAIN`);
+    if (!decision.note.trim()) throw new LedgerError('MISSING_EVIDENCE', 'an operator resolution requires a note');
+    const confirmation: Confirmation = { evidence: 'OPERATOR', status: 'operator', checkedAt: this.now().toISOString() };
+    if (decision.outcome === 'FAILED') return this.transition(id, 'FAILED', { confirmation, note: `OPERATOR: ${decision.note}` });
+    return this.transition(id, 'VERIFIED', { confirmation, fill: decision.fill, note: `OPERATOR: ${decision.note}` });
   }
 
   /**

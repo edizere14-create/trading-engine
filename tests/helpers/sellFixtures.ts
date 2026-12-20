@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { ExecutionLedger, LedgerOptions } from '../../src/execution/executionLedger';
-import { SellTransport, SellQuote, SignedSwap, SignatureStatus, WSOL_MINT } from '../../src/execution/sellExecutor';
+import { SellTransport, SellQuote, SignedSwap, SignatureStatus, SimulatedOutcome, WSOL_MINT } from '../../src/execution/sellExecutor';
 import { SellTxFacts } from '../../src/execution/sellVerifier';
 import { TOKEN_PROGRAM_ID } from '../../src/execution/tokenUnits';
 
@@ -45,7 +45,9 @@ export interface TransportScript {
   balances?: Array<{ raw: bigint; decimals: number; tokenProgram: string } | null>; // consumed in order; last repeats
   quote?: Partial<SellQuote> | Error;
   swap?: Partial<SignedSwap>;
-  simulate?: { ok: boolean; err?: string } | Error;
+  simulate?: { ok: boolean; err?: string; outcome?: SimulatedOutcome } | Error;
+  /** Overrides the simulated wallet changes; null = the simulation returns none. */
+  simulateOutcome?: Partial<SimulatedOutcome> | null;
   send?: 'ok' | Error;
   status?: SignatureStatus | Error | Array<SignatureStatus | Error>; // array = consumed in order, last repeats
   blockHeight?: number | Error;
@@ -105,7 +107,16 @@ export function makeTransport(script: TransportScript = {}): MockTransport {
     async simulate() {
       hit('simulate');
       if (script.simulate instanceof Error) throw script.simulate;
-      return script.simulate ?? { ok: true };
+      if (script.simulate) return script.simulate;
+      if (script.simulateOutcome === null) return { ok: true };
+      return {
+        ok: true,
+        outcome: {
+          tokenDeltaRaw: -BigInt(t.lastQuoteArgs?.rawAmount ?? '0'),
+          lamportDelta: 1_000_000n,
+          ...(script.simulateOutcome ?? {}),
+        },
+      };
     },
     async send(swap) {
       hit('send');
@@ -149,4 +160,9 @@ export function fakeClock() {
     now: () => t,
     sleep: async (ms: number) => { t += ms; },
   };
+}
+
+/** Move a SELL intent to SIGNED with the evidence the ledger now demands. */
+export function signSell(ledger: ExecutionLedger, id: string, signature = 'SELL-SIG-1') {
+  return ledger.transition(id, 'SIGNED', { signature, minOutLamports: '990000', balanceBeforeRaw: '1000', lastValidBlockHeight: 200 });
 }

@@ -53,16 +53,37 @@ export interface SignatureStatus {
   slot?: number;
 }
 
+export interface SimulatedOutcome {
+  /** Wallet-owned token balance change for the sold mint, base units. Negative when tokens leave. */
+  tokenDeltaRaw: bigint;
+  /** Wallet native SOL balance change, lamports (may already include the fee). */
+  lamportDelta: bigint;
+}
+
+/**
+ * Smallest output a quote may guarantee at a given slippage: floor(out * (10000 - bps) / 10000).
+ * Jupiter derives its threshold by rounding down, so rounding the bound up would reject valid quotes.
+ * Using the same floor means the bound is never more than one lamport looser than the exact value.
+ */
+export function minAcceptableOut(outAmount: bigint, slippageBps: number): bigint {
+  return (outAmount * BigInt(10_000 - slippageBps)) / 10_000n;
+}
+
 export interface SellTransport {
   getTokenBalance(mint: string): Promise<{ raw: bigint; decimals: number; tokenProgram: string } | null>;
   getQuote(p: { mint: string; rawAmount: string; slippageBps: number }): Promise<SellQuote>;
   buildSignedSwap(quote: SellQuote): Promise<SignedSwap>;
-  simulate(swap: SignedSwap): Promise<{ ok: boolean; err?: string }>;
+  /**
+   * Simulate the exact signed transaction. `outcome` is the wallet's simulated net token and SOL
+   * change; without it the swap cannot be checked against its quote and is refused.
+   */
+  simulate(swap: SignedSwap): Promise<{ ok: boolean; err?: string; outcome?: SimulatedOutcome }>;
   /** Broadcast. Must not retry internally with a rebuilt transaction. */
   send(swap: SignedSwap): Promise<string>;
   getSignatureStatus(signature: string): Promise<SignatureStatus>;
   getBlockHeight(): Promise<number>;
-  getSellFacts(signature: string): Promise<SellTxFacts | null>;
+  /** Wallet-owned movements of `mint` and SOL in a confirmed transaction; null if the details are unavailable. */
+  getSellFacts(signature: string, mint: string): Promise<SellTxFacts | null>;
 }
 
 export interface SellRequest {
@@ -90,13 +111,24 @@ export interface SellResult {
   remainingTrackedRaw?: bigint;
   remainingWalletRaw?: bigint | null;
   partial?: boolean;
-  /** The ONLY signal that may be used to close a position. */
+  /**
+   * The ONLY signal that may be used to close a position: this order was verified, sold everything
+   * ordered, and the ledger shows no verified quantity left for the position. Other tokens the
+   * wallet happens to hold are reported separately and do not block the close.
+   */
   fullyClosed?: boolean;
+  /** Wallet balance not accounted for by the ledger after this order (dust, airdrops). Informational. */
+  untrackedResidualRaw?: bigint;
 }
 
 export interface SellExecutorOptions {
   confirmTimeoutMs?: number;
   pollIntervalMs?: number;
+  /**
+   * How much lower than the quote's minimum the simulated SOL change may be, to allow for the
+   * network and priority fee the simulation may or may not include. Default 200_000 lamports.
+   */
+  simulationFeeAllowanceLamports?: bigint;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
 }
@@ -107,12 +139,14 @@ export class SellExecutor {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
   private readonly settling = new Set<string>();
+  private readonly feeAllowance: bigint;
 
   constructor(
     private readonly ledger: ExecutionLedger,
     private readonly transport: SellTransport,
     opts: SellExecutorOptions = {}
   ) {
+    this.feeAllowance = opts.simulationFeeAllowanceLamports ?? 200_000n;
     this.confirmTimeoutMs = opts.confirmTimeoutMs ?? 60_000;
     this.pollIntervalMs = opts.pollIntervalMs ?? 1_000;
     this.sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
@@ -199,12 +233,15 @@ export class SellExecutor {
       return this.failBeforeSend(entry, 'BUILD_FAILED', `could not build the swap: ${(err as Error).message}`);
     }
     if (!swap.signature) return this.failBeforeSend(entry, 'BUILD_FAILED', 'signed swap has no signature');
+    let sim: Awaited<ReturnType<SellTransport['simulate']>>;
     try {
-      const sim = await this.transport.simulate(swap);
-      if (!sim.ok) return this.failBeforeSend(entry, 'SIMULATION_FAILED', `simulation failed: ${sim.err ?? 'unknown'}`);
+      sim = await this.transport.simulate(swap);
     } catch (err) {
       return this.failBeforeSend(entry, 'SIMULATION_FAILED', `simulation unavailable: ${(err as Error).message}`);
     }
+    if (!sim.ok) return this.failBeforeSend(entry, 'SIMULATION_FAILED', `simulation failed: ${sim.err ?? 'unknown'}`);
+    const swapProblem = this.checkSimulatedOutcome(sim.outcome, raw, quote.otherAmountThreshold);
+    if (swapProblem) return this.failBeforeSend(entry, swapProblem.code, swapProblem.message);
 
     // 7. Persist the signature BEFORE broadcasting.
     try {
@@ -267,6 +304,8 @@ export class SellExecutor {
       }
 
       if (status.state === 'failed') {
+        const unexplained = await this.balanceEvidenceProblem(entryId);
+        if (unexplained) return this.holdUncertain(entryId, 'FAILED_NEEDS_BALANCE_EVIDENCE', `chain reports a failure but ${unexplained}`);
         const e = this.ledger.transition(entryId, 'FAILED', {
           confirmation: { evidence: 'ONCHAIN_ERROR', status: 'failed', err: status.err, slot: status.slot, checkedAt: new Date(this.now()).toISOString() },
           note: `transaction failed on chain: ${status.err ?? 'unknown'}`,
@@ -310,7 +349,7 @@ export class SellExecutor {
       return { code: 'ROUTE_UNAVAILABLE', message: 'quote returned no output' };
     }
     // Worst acceptable output at the allowed slippage, rounded up so the check is never looser than asked.
-    const floor = (q.outAmount * BigInt(10_000 - req.maxSlippageBps) + 9_999n) / 10_000n;
+    const floor = minAcceptableOut(q.outAmount, req.maxSlippageBps);
     if (q.otherAmountThreshold < floor) {
       return {
         code: 'EXCESSIVE_SLIPPAGE',
@@ -322,6 +361,27 @@ export class SellExecutor {
     }
     if (req.minAcceptableOutLamports !== undefined && q.otherAmountThreshold < req.minAcceptableOutLamports) {
       return { code: 'BELOW_MIN_OUT', message: `minimum output ${q.otherAmountThreshold} is below the required ${req.minAcceptableOutLamports}` };
+    }
+    return null;
+  }
+
+  /** The signed transaction itself must do what the checked quote promised. Missing data is a refusal. */
+  private checkSimulatedOutcome(
+    outcome: SimulatedOutcome | undefined,
+    raw: bigint,
+    minOut: bigint
+  ): { code: string; message: string } | null {
+    if (!outcome) {
+      return { code: 'SIMULATION_UNVERIFIABLE', message: 'simulation returned no balance changes, so the swap cannot be checked against its quote' };
+    }
+    if (outcome.tokenDeltaRaw !== -raw) {
+      return { code: 'SWAP_QUOTE_MISMATCH', message: `swap would move ${outcome.tokenDeltaRaw} token units, the order is -${raw}` };
+    }
+    if (outcome.lamportDelta + this.feeAllowance < minOut) {
+      return {
+        code: 'SWAP_QUOTE_MISMATCH',
+        message: `swap would receive ${outcome.lamportDelta} lamports, below the quote minimum ${minOut} (fee allowance ${this.feeAllowance})`,
+      };
     }
     return null;
   }
@@ -348,6 +408,31 @@ export class SellExecutor {
     } catch { /* see above */ }
   }
 
+  /**
+   * A SELL may only be declared failed if the wallet still holds exactly what it held before the
+   * order. Returns a description of the problem, or null when the balance supports "nothing sold".
+   */
+  private async balanceEvidenceProblem(entryId: string): Promise<string | null> {
+    const entry = this.ledger.get(entryId) as LedgerEntry;
+    if (entry.balanceBeforeRaw === null) return 'the balance before the order was never recorded';
+    let held: bigint;
+    try {
+      const b = await this.transport.getTokenBalance(entry.tokenMint);
+      held = b ? b.raw : 0n;
+    } catch (err) {
+      return `the wallet balance could not be read (${(err as Error).message})`;
+    }
+    if (held !== BigInt(entry.balanceBeforeRaw)) {
+      return `the wallet now holds ${held} units but held ${entry.balanceBeforeRaw} before the order`;
+    }
+    return null;
+  }
+
+  private holdUncertain(entryId: string, code: string, message: string): SellResult {
+    this.markUncertain(entryId, message);
+    return uncertain(code, message, this.ledger.get(entryId));
+  }
+
   private async resolveUnseen(entryId: string, signature: string): Promise<SellResult> {
     const entry = this.ledger.get(entryId) as LedgerEntry;
     let expired = false;
@@ -361,6 +446,8 @@ export class SellExecutor {
       let last: SignatureStatus = { state: 'not_found' };
       try { last = await this.transport.getSignatureStatus(signature); } catch { /* keep not_found */ }
       if (last.state === 'not_found') {
+        const unexplained = await this.balanceEvidenceProblem(entryId);
+        if (unexplained) return this.holdUncertain(entryId, 'FAILED_NEEDS_BALANCE_EVIDENCE', `blockhash expired and the signature is unseen, but ${unexplained}`);
         const e = this.ledger.transition(entryId, 'FAILED', {
           confirmation: { evidence: 'BLOCKHASH_EXPIRED_NOT_FOUND', status: 'not_found', checkedAt: new Date(this.now()).toISOString() },
           note: 'blockhash expired and the transaction was never seen; it can no longer land',
@@ -378,7 +465,14 @@ export class SellExecutor {
       confirmation: { evidence: 'CONFIRMED_ONCHAIN', status: status.state, slot: status.slot, checkedAt: new Date(this.now()).toISOString() },
     });
 
-    const facts = await this.transport.getSellFacts(entry.signature as string);
+    if (!entry.minOutLamports || !/^[0-9]+$/.test(entry.minOutLamports) || BigInt(entry.minOutLamports) <= 0n) {
+      return this.holdUncertain(entryId, 'MISSING_MIN_OUT', 'no recorded minimum output, so proceeds cannot be verified; refusing to treat it as zero');
+    }
+    if (entry.balanceBeforeRaw === null) {
+      return this.holdUncertain(entryId, 'MISSING_BALANCE_BEFORE', 'no recorded pre-order wallet balance, so the sale cannot be verified');
+    }
+
+    const facts = await this.transport.getSellFacts(entry.signature as string, entry.tokenMint);
     if (!facts) {
       this.markUncertain(entryId, 'confirmed but transaction details are unavailable');
       return uncertain('FACTS_UNAVAILABLE', 'transaction confirmed but its token / SOL movements could not be read', this.ledger.get(entryId));
@@ -393,8 +487,8 @@ export class SellExecutor {
     const v = verifySellFill({
       facts,
       requestedRaw: BigInt(entry.rawAmount),
-      minOutLamports: BigInt(entry.minOutLamports ?? '0'),
-      balanceBeforeRaw: BigInt(entry.balanceBeforeRaw ?? '0'),
+      minOutLamports: BigInt(entry.minOutLamports),
+      balanceBeforeRaw: BigInt(entry.balanceBeforeRaw),
       remainingRaw: remaining,
     });
 
@@ -439,7 +533,10 @@ export class SellExecutor {
       remainingTrackedRaw: trackedAfter ?? undefined,
       remainingWalletRaw: remainingWallet,
       partial,
-      fullyClosed: !partial && trackedAfter === 0n && remainingWallet === 0n,
+      fullyClosed: !partial && trackedAfter === 0n,
+      untrackedResidualRaw: remainingWallet === null ? undefined : remainingWallet > this.ledger.heldByMint(e.tokenMint)
+        ? remainingWallet - this.ledger.heldByMint(e.tokenMint)
+        : 0n,
     };
   }
 }

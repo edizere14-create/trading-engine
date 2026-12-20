@@ -319,6 +319,7 @@ describe('SellExecutor: RPC timeouts, missing statuses and uncertainty', () => {
     expect((await exec.sell(req())).status).toBe('UNCERTAIN');
 
     transport.script.blockHeight = 201; // past lastValidBlockHeight (200)
+    transport.script.balances = [{ raw: 1000n, decimals: DECIMALS, tokenProgram: TOKEN_PROGRAM_ID }]; // wallet still holds everything it held before: nothing was sold
     const id = sellEntries(ledger)[0].id;
     const r = await exec.settle(id);
     expect(r).toMatchObject({ status: 'FAILED', code: 'EXPIRED_NOT_LANDED' });
@@ -339,7 +340,10 @@ describe('SellExecutor: RPC timeouts, missing statuses and uncertainty', () => {
   });
 
   it('an on-chain failure is a definite FAILED, tokens stay tracked, and a retry is then allowed', async () => {
-    const { exec, transport, ledger } = setup({ status: { state: 'failed', err: '{"InstructionError":[2,{"Custom":6001}]}' } });
+    const { exec, transport, ledger } = setup({
+      status: { state: 'failed', err: '{"InstructionError":[2,{"Custom":6001}]}' },
+      balances: [{ raw: 1000n, decimals: DECIMALS, tokenProgram: TOKEN_PROGRAM_ID }], // unchanged before and after
+    });
     expect(await exec.sell(req())).toMatchObject({ status: 'FAILED', code: 'TX_FAILED' });
     expect(sellEntries(ledger)[0].confirmation?.evidence).toBe('ONCHAIN_ERROR');
     expect(ledger.trackedRemaining(POSITION)).toBe(1000n);

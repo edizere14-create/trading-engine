@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import { ExecutionLedger, LedgerError } from '../src/execution/executionLedger';
 import { TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID } from '../src/execution/tokenUnits';
-import { MINT, POSITION, DECIMALS, tmpLedgerPath, newLedger, seedVerifiedBuy } from './helpers/sellFixtures';
+import { MINT, POSITION, DECIMALS, tmpLedgerPath, newLedger, seedVerifiedBuy, signSell } from './helpers/sellFixtures';
 
 const confirmation = { evidence: 'CONFIRMED_ONCHAIN' as const, status: 'confirmed', checkedAt: '2026-01-01T00:00:00Z' };
 
@@ -66,7 +66,7 @@ describe('ExecutionLedger: duplicate prevention', () => {
   it('an UNCERTAIN order blocks new orders for that mint', () => {
     const l = newLedger(tmpLedgerPath());
     const e = beginSell(l);
-    l.transition(e.id, 'SIGNED', { signature: 's' });
+    signSell(l, e.id, 's');
     l.transition(e.id, 'UNCERTAIN', { note: 'unknown' });
     expect(() => beginSell(l)).toThrow(expect.objectContaining({ code: 'DUPLICATE' }));
   });
@@ -89,14 +89,14 @@ describe('ExecutionLedger: state machine and evidence', () => {
     expect(() => l.transition(e.id, 'VERIFIED', { fill: { tokenRaw: '1', lamports: '1' }, confirmation })).toThrow(/not allowed/);
     expect(() => l.transition(e.id, 'SUBMITTED')).toThrow(/not allowed/);
     l.transition(e.id, 'FAILED');
-    expect(() => l.transition(e.id, 'SIGNED', { signature: 's' })).toThrow(/not allowed/);
+    expect(() => signSell(l, e.id, 's')).toThrow(/not allowed/);
   });
 
   it('SIGNED needs a signature, VERIFIED needs fill and confirmation, FAILED after signing needs evidence', () => {
     const l = newLedger(tmpLedgerPath());
     const e = beginSell(l);
     expect(() => l.transition(e.id, 'SIGNED')).toThrow(/signature/);
-    l.transition(e.id, 'SIGNED', { signature: 's' });
+    signSell(l, e.id, 's');
     l.transition(e.id, 'SUBMITTED');
     expect(() => l.transition(e.id, 'FAILED')).toThrow(/evidence/);
     l.transition(e.id, 'CONFIRMED', { confirmation });
@@ -107,7 +107,7 @@ describe('ExecutionLedger: state machine and evidence', () => {
   it('a signature cannot be replaced once recorded', () => {
     const l = newLedger(tmpLedgerPath());
     const e = beginSell(l);
-    l.transition(e.id, 'SIGNED', { signature: 'first' });
+    signSell(l, e.id, 'first');
     l.transition(e.id, 'SUBMITTED');
     l.transition(e.id, 'UNCERTAIN', { note: 'x' });
     expect(() => l.transition(e.id, 'CONFIRMED', { signature: 'second', confirmation })).toThrow(/signature/);
@@ -127,7 +127,7 @@ describe('ExecutionLedger: tracked quantity', () => {
     seedVerifiedBuy(l, { raw: 9_007_199_254_740_993n }); // 2^53 + 1
     expect(l.trackedRemaining(POSITION)).toBe(9_007_199_254_740_993n);
     const s = beginSell(l, 3n);
-    l.transition(s.id, 'SIGNED', { signature: 's' });
+    signSell(l, s.id, 's');
     l.transition(s.id, 'SUBMITTED');
     l.transition(s.id, 'CONFIRMED', { confirmation });
     l.transition(s.id, 'VERIFIED', { fill: { tokenRaw: '3', lamports: '10' } });
@@ -153,7 +153,7 @@ describe('ExecutionLedger: atomic persistence and crash recovery', () => {
     const before = fs.readFileSync(file, 'utf8');
 
     fail = true;
-    expect(() => l.transition(e.id, 'SIGNED', { signature: 's' })).toThrow(expect.objectContaining({ code: 'WRITE_FAILED' }));
+    expect(() => signSell(l, e.id, 's')).toThrow(expect.objectContaining({ code: 'WRITE_FAILED' }));
     expect(l.get(e.id)?.state).toBe('INTENT');           // memory not ahead of disk
     expect(fs.readFileSync(file, 'utf8')).toBe(before);  // file not half-written
     expect(fs.existsSync(`${file}.tmp`)).toBe(false);    // temp cleaned up
@@ -212,7 +212,7 @@ describe('ExecutionLedger: atomic persistence and crash recovery', () => {
     const file = tmpLedgerPath();
     const a = newLedger(file);
     const e = beginSell(a);
-    a.transition(e.id, 'SIGNED', { signature: 'sig' });
+    signSell(a, e.id, 'sig');
     if (stage !== 'SIGNED') a.transition(e.id, 'SUBMITTED');
     if (stage === 'CONFIRMED') a.transition(e.id, 'CONFIRMED', { confirmation });
 
@@ -233,5 +233,92 @@ describe('ExecutionLedger: atomic persistence and crash recovery', () => {
     expect(r1.orphans).toHaveLength(1);
     expect(r2.orphans).toHaveLength(1);
     expect(r2.nowUncertain).toHaveLength(0);
+  });
+});
+
+describe('ExecutionLedger: P6 evidence required before a SELL is signed', () => {
+  const signed = (l: ExecutionLedger, patch: object) => {
+    const e = beginSell(l);
+    return () => l.transition(e.id, 'SIGNED', { signature: 's', ...patch });
+  };
+  it.each([
+    ['no minimum output', { balanceBeforeRaw: '1000' }],
+    ['a zero minimum output', { minOutLamports: '0', balanceBeforeRaw: '1000' }],
+    ['a non-numeric minimum output', { minOutLamports: 'abc', balanceBeforeRaw: '1000' }],
+    ['no pre-order balance', { minOutLamports: '990000' }],
+  ])('refuses SIGNED with %s', (_n, patch) => {
+    expect(signed(newLedger(tmpLedgerPath()), patch)).toThrow(expect.objectContaining({ code: 'MISSING_EVIDENCE' }));
+  });
+  it('accepts SIGNED with both', () => {
+    expect(signed(newLedger(tmpLedgerPath()), { minOutLamports: '990000', balanceBeforeRaw: '1000' })).not.toThrow();
+  });
+  it('BUYs are not required to carry SELL-only evidence', () => {
+    const l = newLedger(tmpLedgerPath());
+    const e = l.begin({ kind: 'BUY', positionId: 'p', tokenMint: MINT, rawAmount: 0n, decimals: 6, tokenProgram: TOKEN_PROGRAM_ID });
+    expect(() => l.transition(e.id, 'SIGNED', { signature: 's' })).not.toThrow();
+  });
+});
+
+describe('ExecutionLedger: load validation', () => {
+  const entryOf = (l: ExecutionLedger) => { const e = beginSell(l); return e.id; };
+  function corrupt(mutate: (e: Record<string, unknown>) => void) {
+    const file = tmpLedgerPath();
+    const l = newLedger(file);
+    const id = entryOf(l);
+    const json = JSON.parse(fs.readFileSync(file, 'utf8'));
+    mutate(json.entries[id]);
+    fs.writeFileSync(file, JSON.stringify(json));
+    return () => newLedger(file);
+  }
+  it.each([
+    ['a float quantity', (e: Record<string, unknown>) => { e.rawAmount = '1.5'; }],
+    ['a numeric quantity', (e: Record<string, unknown>) => { e.rawAmount = 100; }],
+    ['an unknown state', (e: Record<string, unknown>) => { e.state = 'DONE'; }],
+    ['an unknown kind', (e: Record<string, unknown>) => { e.kind = 'HODL'; }],
+    ['a mismatched id', (e: Record<string, unknown>) => { e.id = 'other'; }],
+    ['missing decimals', (e: Record<string, unknown>) => { e.decimals = 'six'; }],
+    ['a non-digit fill quantity', (e: Record<string, unknown>) => { e.fill = { tokenRaw: '1e6', lamports: '1' }; }],
+  ])('refuses to start with %s', (_n, mutate) => {
+    expect(corrupt(mutate)).toThrow(expect.objectContaining({ code: 'CORRUPT' }));
+  });
+  it('a valid ledger still loads', () => {
+    expect(corrupt(() => undefined)).not.toThrow();
+  });
+});
+
+describe('ExecutionLedger: heldByMint and operator resolution', () => {
+  it('heldByMint is verified buys minus verified sells for the mint only', () => {
+    const l = newLedger(tmpLedgerPath());
+    seedVerifiedBuy(l, { raw: 700n });
+    seedVerifiedBuy(l, { positionId: 'p2', mint: 'OtherMint', raw: 50n });
+    expect(l.heldByMint(MINT)).toBe(700n);
+    expect(l.heldByMint('OtherMint')).toBe(50n);
+    expect(l.heldByMint('Nothing')).toBe(0n);
+  });
+
+  function uncertainSell(l: ExecutionLedger) {
+    const e = beginSell(l);
+    signSell(l, e.id);
+    l.transition(e.id, 'UNCERTAIN', { note: 'x' });
+    return e.id;
+  }
+  it('an operator can fail or verify an UNCERTAIN order, only with a note, recorded as OPERATOR evidence', () => {
+    const l = newLedger(tmpLedgerPath());
+    const id = uncertainSell(l);
+    expect(() => l.operatorResolveUncertain(id, { outcome: 'FAILED', note: ' ' })).toThrow(/note/);
+    const done = l.operatorResolveUncertain(id, { outcome: 'FAILED', note: 'checked explorer: tx never landed' });
+    expect(done).toMatchObject({ state: 'FAILED', confirmation: { evidence: 'OPERATOR' } });
+    expect(done.note).toMatch(/^OPERATOR:/);
+
+    const l2 = newLedger(tmpLedgerPath());
+    const id2 = uncertainSell(l2);
+    const v = l2.operatorResolveUncertain(id2, { outcome: 'VERIFIED', note: 'confirmed on explorer', fill: { tokenRaw: '1000', lamports: '1000000' } });
+    expect(v.state).toBe('VERIFIED');
+  });
+  it('refuses to operator-resolve an order that is not UNCERTAIN, or an unknown id', () => {
+    const l = newLedger(tmpLedgerPath());
+    const e = beginSell(l);
+    expect(() => l.operatorResolveUncertain(e.id, { outcome: 'FAILED', note: 'x' })).toThrow(/not UNCERTAIN/);
+    expect(() => l.operatorResolveUncertain('nope', { outcome: 'FAILED', note: 'x' })).toThrow(/not found/);
   });
 });

@@ -52,6 +52,7 @@ export function verifySellFill(input: VerifySellInput): SellVerification {
   }
 
   const reasons: string[] = [];
+  if (minOutLamports <= 0n) reasons.push('minimum output is missing or zero; proceeds cannot be verified');
   const soldRaw = facts.preTokenRaw - facts.postTokenRaw;
   // Lamports credited to the wallet, with the fee the wallet paid added back.
   const receivedLamports = facts.postLamports - facts.preLamports + facts.feeLamports;

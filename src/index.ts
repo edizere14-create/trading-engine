@@ -7,7 +7,11 @@ import * as nodePath from 'path';
 import { randomUUID } from 'crypto';
 import { ExecutionLedger } from './execution/executionLedger';
 import { readMintInfo } from './execution/tokenInfo';
-import { beginBuy, signedHook, completeBuy, persistOrphanAfterRegistrationFailure } from './execution/buyRecorder';
+import { persistOrphanAfterRegistrationFailure } from './execution/buyRecorder';
+import { runLiveBuy, registerPosition } from './execution/liveBuy';
+import { resolveLiveExecution } from './execution/liveGate';
+import { OrderReconciler } from './execution/orderReconciler';
+import { createChainReader } from './execution/chainReader';
 import type { EntryFill } from './position/positionManager';
 import axios from 'axios';
 
@@ -82,6 +86,8 @@ let regimeDetector: HiddenMarkovRegimeDetector | null = null;
 let portfolioOptimizer: PortfolioOptimizer | null = null;
 let executionEngine: ExecutionEngine | null = null;
 let executionLedger: ExecutionLedger | null = null;
+/** Set when a live BUY could not be made durable: no further live BUYs until a restart and a human look. */
+let liveBuysHalted = false;
 let deployerIntel: DeployerIntelligence | null = null;
 let socialEngine: SocialSignalEngine | null = null;
 let simulator: OnChainSimulator | null = null;
@@ -484,7 +490,14 @@ async function boot(): Promise<void> {
   const telegram = new TelegramNotifier(cfg.TELEGRAM_BOT_TOKEN, cfg.TELEGRAM_CHAT_ID);
   let executionWallet: Keypair | null = null;
 
-  if (!cfg.isPaperMode) {
+  const liveGate = resolveLiveExecution(cfg.isPaperMode);
+  if (!cfg.isPaperMode && !liveGate.enabled) {
+    // The wallet key is deliberately NOT loaded: every live order is blocked.
+    logger.error('LIVE EXECUTION DISABLED', { reason: liveGate.reason });
+    void telegram.send(`LIVE EXECUTION DISABLED\n${liveGate.reason}`);
+  }
+
+  if (!cfg.isPaperMode && liveGate.enabled) {
     executionWallet = loadExecutionWallet(cfg.WALLET_PRIVATE_KEY);
     if (!executionWallet) {
       logger.warn('LIVE mode active but WALLET_PRIVATE_KEY is missing; autonomous live executions are disabled');
@@ -510,6 +523,20 @@ async function boot(): Promise<void> {
           'New orders for those tokens are blocked until reconciled.'
         );
       }
+      // Read-only: resolves uncertain BUYs only on transaction-status AND wallet-balance evidence.
+      const reconciler = new OrderReconciler(executionLedger, createChainReader(cfg.connection, executionWallet.publicKey.toBase58()));
+      void reconciler.reconcileAll().then((reports) => {
+        for (const r of reports) {
+          logger.warn('Uncertain order reconciliation', r as unknown as Record<string, unknown>);
+        }
+        const stuck = reports.filter((r) => r.outcome === 'STILL_UNCERTAIN');
+        if (stuck.length > 0) {
+          void telegram.send(
+            `UNCERTAIN ORDERS STILL UNRESOLVED: ${stuck.length}\n` +
+            stuck.map((r) => `${r.kind} ${r.tokenMint}: ${r.reason}`).join('\n').slice(0, 1500)
+          );
+        }
+      }).catch((err) => logger.error('Order reconciliation failed', { error: err instanceof Error ? err.message : String(err) }));
     }
   }
 
@@ -1469,52 +1496,69 @@ async function boot(): Promise<void> {
             simulation,
             urgency
           );
-      // One real BUY = one transaction = one durable ledger record. Chunked strategies would
-      // produce several signatures per record, so they are refused until the ledger supports them.
-      if (plan.strategy !== 'IMMEDIATE') {
+      if (liveBuysHalted) {
         bumpGateBlockReason('executionUnavailable');
-        logger.warn('Autonomous execution blocked: chunked BUY strategies are not ledger-safe yet', {
+        logger.error('Autonomous execution blocked: live BUYs are halted until the execution ledger is checked', {
           tokenCA: signal.tokenCA,
-          strategy: plan.strategy,
         });
         return;
       }
 
-      // Durable INTENT first. If the mint cannot be read or the record cannot be written, do not trade.
-      const positionId = randomUUID();
-      let buyEntryId: string;
-      try {
-        const mintInfo = await readMintInfo(cfg.connection, signal.tokenCA);
-        buyEntryId = beginBuy(executionLedger, { positionId, tokenMint: signal.tokenCA, mintInfo }).id;
-      } catch (err) {
+      const outcome = await runLiveBuy(
+        {
+          ledger: executionLedger,
+          readMint: (mint) => readMintInfo(cfg.connection, mint),
+          execute: (livePlan) => executionEngine!.execute(livePlan, executionWallet!),
+          incidentFile: nodePath.join(cfg.DATA_DIR, 'executionIncidents.log'),
+        },
+        { positionId: randomUUID(), tokenMint: signal.tokenCA, plan }
+      );
+
+      if (outcome.kind === 'BLOCKED') {
         bumpGateBlockReason('executionUnavailable');
-        logger.error('Autonomous execution blocked: no durable ledger record could be created', {
+        logger.warn('Autonomous execution blocked before sending', {
           tokenCA: signal.tokenCA,
-          error: err instanceof Error ? err.message : String(err),
+          code: outcome.code,
+          reason: outcome.reason,
         });
-        void telegram.send(
-          `AUTONOMOUS EXECUTION BLOCKED\nToken: ${signal.tokenCA}\nReason: execution ledger / mint lookup failed`
-        );
+        if (outcome.code === 'LEDGER_UNAVAILABLE') {
+          void telegram.send(
+            `AUTONOMOUS EXECUTION BLOCKED\nToken: ${signal.tokenCA}\nReason: execution ledger / mint lookup failed`
+          );
+        }
         return;
       }
-      plan.onSigned = signedHook(executionLedger, buyEntryId);
-
-      const result = await executionEngine.execute(plan, executionWallet);
-      const recorded = completeBuy(executionLedger, buyEntryId, result);
-      if (recorded.kind === 'RECORDED') {
-        entryFill = recorded.fill;
-      } else if (recorded.kind === 'ORPHANED' || recorded.kind === 'UNCERTAIN') {
-        const reason = recorded.reason;
+      if (outcome.kind === 'NEEDS_RECONCILIATION') {
         logger.error('LIVE BUY needs reconciliation: holding may exist without a tracked position', {
           tokenCA: signal.tokenCA,
-          kind: recorded.kind,
-          reason,
+          reason: outcome.reason,
+          orphanId: outcome.orphanId,
         });
         void telegram.send(
-          `LIVE BUY NEEDS RECONCILIATION\nToken: ${signal.tokenCA}\nState: ${recorded.kind}\nReason: ${reason}\nNo automatic sell will be attempted.`
+          `LIVE BUY NEEDS RECONCILIATION\nToken: ${signal.tokenCA}\nReason: ${outcome.reason}\nNo automatic sell will be attempted.`
         );
         return;
       }
+      if (outcome.kind === 'INTERVENTION_REQUIRED') {
+        liveBuysHalted = true;
+        logger.error('LIVE BUY NEEDS MANUAL INTERVENTION: the ledger could not record it; live BUYs halted', {
+          tokenCA: signal.tokenCA,
+          signature: outcome.signature,
+          rawAmount: outcome.rawAmount,
+          mayHaveExecuted: outcome.mayHaveExecuted,
+          incidentWritten: outcome.incidentWritten,
+          reason: outcome.reason,
+        });
+        void telegram.send(
+          `LIVE BUY NEEDS MANUAL INTERVENTION\nToken: ${signal.tokenCA}\n` +
+          `Tx: ${outcome.signature ?? 'none'}\nTokens (base units): ${outcome.rawAmount ?? 'unknown'}\n` +
+          `Ledger could not record this. Live BUYs are halted until restart.\nReason: ${outcome.reason}`
+        );
+        return;
+      }
+
+      const result = outcome.result;
+      if (outcome.kind === 'FILLED') entryFill = outcome.fill;
       if (!result.success) {
         antifragileEngine?.recordJupiterFailure();
         logger.warn('Autonomous execution failed', {
@@ -1550,13 +1594,11 @@ async function boot(): Promise<void> {
     }
 
     // Open the trade
-    let opened = false;
-    let registrationError: string | undefined;
-    try {
-      opened = positionManager!.openTrade(signal, survival, entryFill);
-    } catch (err) {
-      registrationError = err instanceof Error ? err.message : String(err);
-    }
+    // Paper mode: an openTrade exception propagates exactly as before. Live: captured so the
+    // holding can be persisted as an orphan.
+    const registration = registerPosition(positionManager!, signal, survival, entryFill, cfg.isPaperMode);
+    const opened = registration.opened;
+    const registrationError = registration.error;
     if (opened) {
       bumpGateMetric('tradeOpened');
       if (signal.poolAddress) {
@@ -1823,7 +1865,9 @@ async function boot(): Promise<void> {
   });
 
   bus.on('position:tierClosed', (pc) => {
-    journal?.recordPartialClose(pc);
+    // A tier hit is only a real exit in paper mode. Live partial exits are journaled after a
+    // verified SELL; recording one here would claim a sale that never happened.
+    if (cfg.isPaperMode) journal?.recordPartialClose(pc);
   });
 
   // A poller price far from the on-chain price was not applied: ask the pool for its own reading,
