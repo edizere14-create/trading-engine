@@ -6,6 +6,14 @@
 //   1. On boot: download all files from Supabase → local disk
 //   2. Periodic: upload changed files (by mtime) every SYNC_INTERVAL_MS
 //   3. On shutdown: final upload of all tracked files
+//
+// Isolation guard: the Supabase credentials alone are not enough to sync. The bucket holds the
+// production trade history and journal, and a second service (staging, a clone, a local run)
+// that inherited the credentials would download them over its own files and then upload its own
+// over production every 30 s. So sync also requires DATA_SYNC_ALLOW_SERVICE to equal this
+// service's own RENDER_SERVICE_ID, which Render injects per service and which cannot be copied
+// between services the way an environment variable can. Anything else leaves sync off and makes
+// no request to Supabase at all.
 
 import * as fs from 'fs';
 import * as path from 'path';
@@ -42,11 +50,15 @@ export class DataSync {
   private files: FileState[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
   private rootDir: string;
+  private allowedServiceId: string;
+  private serviceId: string;
 
   constructor() {
     this.supabaseUrl = process.env.SUPABASE_URL || '';
     this.supabaseKey = process.env.SUPABASE_SERVICE_KEY || '';
     this.bucket = process.env.SUPABASE_BUCKET || 'trading-data';
+    this.allowedServiceId = (process.env.DATA_SYNC_ALLOW_SERVICE || '').trim();
+    this.serviceId = (process.env.RENDER_SERVICE_ID || '').trim();
     this.rootDir = process.cwd();
 
     const dataDirName = (process.env.DATA_DIR || './data').replace(/^\.\//, '').replace(/\\/g, '/').replace(/^\/+/, '');
@@ -61,14 +73,41 @@ export class DataSync {
     }
   }
 
-  get enabled(): boolean {
+  private get configured(): boolean {
     return !!(this.supabaseUrl && this.supabaseKey);
+  }
+
+  /**
+   * Why sync is off although Supabase credentials are present, or undefined when it may run
+   * (or when there are no credentials, in which case there is nothing to guard).
+   */
+  get blockedReason(): string | undefined {
+    if (!this.configured) return undefined;
+    if (!this.allowedServiceId) {
+      return 'DATA_SYNC_ALLOW_SERVICE is not set; set it to this service\'s RENDER_SERVICE_ID to allow sync';
+    }
+    if (!this.serviceId) {
+      return 'RENDER_SERVICE_ID is not set (not running on Render); sync is only allowed on the Render service named in DATA_SYNC_ALLOW_SERVICE';
+    }
+    if (this.allowedServiceId !== this.serviceId) {
+      return `this service is "${this.serviceId}" but sync is allowed only for "${this.allowedServiceId}"`;
+    }
+    return undefined;
+  }
+
+  get enabled(): boolean {
+    return this.configured && this.blockedReason === undefined;
   }
 
   // ── Restore all files from Supabase on boot ──────────────────────────────
   async restore(): Promise<void> {
     if (!this.enabled) {
-      logger.warn('DataSync disabled — SUPABASE_URL or SUPABASE_SERVICE_KEY not set');
+      const blocked = this.blockedReason;
+      if (blocked) {
+        logger.warn(`DataSync disabled — Supabase credentials are present but ${blocked}. No request to Supabase will be made.`);
+      } else {
+        logger.warn('DataSync disabled — SUPABASE_URL or SUPABASE_SERVICE_KEY not set');
+      }
       return;
     }
 
@@ -116,6 +155,7 @@ export class DataSync {
 
   // ── Upload only files that changed since last sync ───────────────────────
   async syncChanged(): Promise<void> {
+    if (!this.enabled) return;
     for (const file of this.files) {
       try {
         if (!fs.existsSync(file.localPath)) continue;
@@ -178,6 +218,10 @@ export class DataSync {
     url: string,
     body?: Buffer,
   ): Promise<Buffer | null> {
+    // Single choke point for all Supabase traffic: nothing goes out unless sync is allowed.
+    if (!this.enabled) {
+      return Promise.reject(new Error('DataSync is disabled; refusing to contact Supabase'));
+    }
     return new Promise((resolve, reject) => {
       const parsed = new URL(url);
       const mod = parsed.protocol === 'https:' ? https : http;

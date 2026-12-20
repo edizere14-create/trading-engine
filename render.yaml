@@ -94,3 +94,7 @@ services:
         sync: false
       - key: TELEGRAM_CHAT_ID
         sync: false
+      # Cloud data sync only runs on the service whose RENDER_SERVICE_ID equals this value.
+      # Set it on the production service only; never on staging, clones or local runs.
+      - key: DATA_SYNC_ALLOW_SERVICE
+        sync: false
