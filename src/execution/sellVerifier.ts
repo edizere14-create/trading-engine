@@ -17,6 +17,8 @@ export interface SellTxFacts {
   feeLamports: bigint;
   preLamports: bigint;
   postLamports: bigint;
+  /** Lamports refunded because the sold token account was closed in this transaction. Not sale proceeds. */
+  rentRefundLamports?: bigint;
   preTokenRaw: bigint;
   postTokenRaw: bigint;
   slot?: number;
@@ -55,7 +57,8 @@ export function verifySellFill(input: VerifySellInput): SellVerification {
   if (minOutLamports <= 0n) reasons.push('minimum output is missing or zero; proceeds cannot be verified');
   const soldRaw = facts.preTokenRaw - facts.postTokenRaw;
   // Lamports credited to the wallet, with the fee the wallet paid added back.
-  const receivedLamports = facts.postLamports - facts.preLamports + facts.feeLamports;
+  // Rent refunded by closing the emptied token account is not sale proceeds, so it is removed.
+  const receivedLamports = facts.postLamports - facts.preLamports + facts.feeLamports - (facts.rentRefundLamports ?? 0n);
 
   if (soldRaw <= 0n) reasons.push('no tokens left the wallet');
   if (soldRaw > requestedRaw) reasons.push(`sold ${soldRaw} exceeds ordered ${requestedRaw}`);
@@ -92,7 +95,16 @@ export function extractSellTxFacts(
       try { return acc + BigInt(b.uiTokenAmount.amount); } catch { return acc; }
     }, 0n);
 
+  // A token account of this mint that existed before and has zero lamports after was closed; its rent came back to the wallet.
+  const closedRent = (meta.preTokenBalances ?? []).reduce((acc, b) => {
+    if (b.mint !== mint || b.owner !== wallet) return acc;
+    const post = meta.postBalances[b.accountIndex];
+    if (post !== 0) return acc;
+    return acc + BigInt(meta.preBalances[b.accountIndex] ?? 0);
+  }, 0n);
+
   return {
+    rentRefundLamports: closedRent,
     err: meta.err ?? null,
     feeLamports: BigInt(meta.fee ?? 0),
     preLamports: BigInt(meta.preBalances[idx] ?? 0),

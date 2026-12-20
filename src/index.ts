@@ -508,7 +508,12 @@ async function boot(): Promise<void> {
 
       // Durable execution ledger. A corrupt ledger stops startup: live trading must never run
       // without a trustworthy record of what was bought and what is still unresolved.
-      executionLedger = new ExecutionLedger(nodePath.join(cfg.DATA_DIR, 'executionLedger.json'));
+      executionLedger = new ExecutionLedger(nodePath.join(cfg.DATA_DIR, 'executionLedger.json'), {
+        onDurabilityWarning: (kind, message) => {
+          logger.error('EXECUTION LEDGER DURABILITY WARNING', { kind, message });
+          void telegram.send(`EXECUTION LEDGER DURABILITY WARNING\n${kind}: ${message}\nWrites are still succeeding, but crash-safety is reduced. Check the data disk.`);
+        },
+      });
       const recovery = executionLedger.recoverAfterCrash();
       logger.info('Execution ledger loaded', {
         failedIntents: recovery.failedIntents.length,

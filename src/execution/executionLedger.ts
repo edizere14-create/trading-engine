@@ -152,6 +152,14 @@ export interface LedgerOptions {
   beforeRename?: () => void;
   /** Test seam: replaces the atomic publish step (default fs.renameSync). */
   rename?: (from: string, to: string) => void;
+  /**
+   * Called when a durability safeguard (directory sync, previous-generation copy) fails but the write
+   * itself succeeded. Fired on the first occurrence of each distinct message, so a persistent fault
+   * alerts once instead of on every write.
+   */
+  onDurabilityWarning?: (kind: 'DIRECTORY_SYNC' | 'BACKUP_COPY', message: string) => void;
+  /** Test seam: fsync of the containing directory (default: real fsync, skipped where the OS cannot open a directory). */
+  dirSync?: (dir: string) => void;
   idFactory?: () => string;
 }
 
@@ -184,6 +192,10 @@ export class ExecutionLedger {
   private entries = new Map<string, LedgerEntry>();
   private readonly now: () => Date;
   private readonly beforeRename?: () => void;
+  private readonly dirSync: (dir: string) => void;
+  private readonly onDurabilityWarning?: LedgerOptions['onDurabilityWarning'];
+  private lastDirSyncError: string | null = null;
+  private lastBackupError: string | null = null;
   private readonly rename: (from: string, to: string) => void;
   private readonly idFactory: () => string;
   private seq = 0;
@@ -192,6 +204,8 @@ export class ExecutionLedger {
     this.now = opts.now ?? (() => new Date());
     this.beforeRename = opts.beforeRename;
     this.rename = opts.rename ?? ((from, to) => fs.renameSync(from, to));
+    this.dirSync = opts.dirSync ?? defaultDirSync;
+    this.onDurabilityWarning = opts.onDurabilityWarning;
     this.idFactory = opts.idFactory ?? (() => `${Date.now().toString(36)}-${(this.seq++).toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
     this.load();
   }
@@ -233,11 +247,59 @@ export class ExecutionLedger {
         fs.closeSync(fd);
       }
       this.beforeRename?.();
+      const staged = this.stagePreviousGeneration();
       this.rename(tmp, this.filePath);
+      if (staged) this.publishPreviousGeneration();
+      this.syncDirectory();
     } catch (err) {
       try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      try { fs.rmSync(`${this.filePath}.bak.tmp`, { force: true }); } catch { /* ignore */ }
       throw new LedgerError('WRITE_FAILED', `execution ledger write failed: ${(err as Error).message}`);
     }
+  }
+
+  /**
+   * Best-effort. The last good file is copied aside BEFORE it is replaced, but only becomes <ledger>.bak
+   * after the new file is in place, so a failed write never overwrites the older generation. Never throws.
+   */
+  private stagePreviousGeneration(): boolean {
+    try {
+      if (!fs.existsSync(this.filePath)) return false;
+      fs.copyFileSync(this.filePath, `${this.filePath}.bak.tmp`);
+      return true;
+    } catch (err) {
+      this.warn('BACKUP_COPY', (err as Error).message);
+      return false;
+    }
+  }
+
+  private publishPreviousGeneration(): void {
+    try {
+      fs.renameSync(`${this.filePath}.bak.tmp`, `${this.filePath}.bak`);
+    } catch (err) {
+      this.warn('BACKUP_COPY', (err as Error).message);
+    }
+  }
+
+  /** Make the rename itself durable. Best-effort: by now the new file is in place, so a failure must not roll memory back. */
+  private syncDirectory(): void {
+    try {
+      this.dirSync(path.dirname(this.filePath));
+    } catch (err) {
+      this.warn('DIRECTORY_SYNC', (err as Error).message);
+    }
+  }
+
+  private warn(kind: 'DIRECTORY_SYNC' | 'BACKUP_COPY', message: string): void {
+    const previous = kind === 'DIRECTORY_SYNC' ? this.lastDirSyncError : this.lastBackupError;
+    if (kind === 'DIRECTORY_SYNC') this.lastDirSyncError = message; else this.lastBackupError = message;
+    if (previous === message) return;
+    try { this.onDurabilityWarning?.(kind, message); } catch { /* an alert hook must never fail a ledger write */ }
+  }
+
+  /** Durability problems that did not stop a write. Surfaced so an operator can see them. */
+  durabilityWarnings(): { directorySync: string | null; backupCopy: string | null } {
+    return { directorySync: this.lastDirSyncError, backupCopy: this.lastBackupError };
   }
 
   /** Apply a mutation; if persisting fails, restore memory so it never runs ahead of disk. */
@@ -501,4 +563,11 @@ export class ExecutionLedger {
     }
     return out;
   }
+}
+
+/** fsync a directory so a rename survives power loss. Windows cannot open directories; there the call is a no-op. */
+function defaultDirSync(dir: string): void {
+  if (process.platform === 'win32') return;
+  const fd = fs.openSync(dir, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }

@@ -139,6 +139,8 @@ export class SellExecutor {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
   private readonly settling = new Set<string>();
+  /** Orders inside sell() between the SIGNED write and the end of the broadcast attempt. */
+  private readonly sending = new Set<string>();
   private readonly feeAllowance: bigint;
 
   constructor(
@@ -244,6 +246,7 @@ export class SellExecutor {
     if (swapProblem) return this.failBeforeSend(entry, swapProblem.code, swapProblem.message);
 
     // 7. Persist the signature BEFORE broadcasting.
+    this.sending.add(entry.id);
     try {
       entry = this.ledger.transition(entry.id, 'SIGNED', {
         signature: swap.signature,
@@ -252,6 +255,7 @@ export class SellExecutor {
         lastValidBlockHeight: swap.lastValidBlockHeight,
       });
     } catch (err) {
+      this.sending.delete(entry.id);
       return this.failBeforeSend(entry, 'LEDGER_WRITE_FAILED', `could not persist the signature, not sending: ${(err as Error).message}`);
     }
 
@@ -259,6 +263,7 @@ export class SellExecutor {
     try {
       const sent = await this.transport.send(swap);
       if (sent !== swap.signature) {
+        this.sending.delete(entry.id);
         this.markUncertain(entry.id, `send returned ${sent}, expected ${swap.signature}`);
         return this.settle(entry.id);
       }
@@ -266,6 +271,7 @@ export class SellExecutor {
     } catch (err) {
       this.markUncertain(entry.id, `send did not return cleanly: ${(err as Error).message}`);
     }
+    this.sending.delete(entry.id);
     return this.settle(entry.id);
   }
 
@@ -283,6 +289,8 @@ export class SellExecutor {
     if (initial.state === 'FAILED') return failed('ALREADY_FAILED', initial.note ?? 'order failed', initial);
     if (initial.state === 'INTENT') return failed('NO_SIGNATURE', 'no transaction was ever signed', initial);
     if (!initial.signature) return refused('NO_SIGNATURE', 'entry has no signature to check');
+    // The order is between "signed" and "broadcast" inside sell(); that is not a crash, so do not touch it.
+    if (this.sending.has(entryId)) return uncertain('IN_PROGRESS', 'order is being broadcast right now', initial);
     if (this.settling.has(entryId)) return uncertain('IN_PROGRESS', 'another settle is already running for this order', initial);
 
     this.settling.add(entryId);
