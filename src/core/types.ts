@@ -328,6 +328,13 @@ export interface TradePosition {
   realizedMultiple?: number;
   outcome?: 'WIN' | 'LOSS' | 'BREAKEVEN';
 
+  // Real-BUY fill record (live only; absent for paper trades). Quantities are token base units as digit strings.
+  entryTokenRaw?: string;
+  entryDecimals?: number;
+  entryTokenProgram?: string;
+  entrySignature?: string;
+  entryLedgerId?: string;
+
   // v2 sniper fields
   priceBasisInvalid?: boolean;
   entryPriceBasis?: 'OPEN_PRICE' | 'FIRST_TICK';

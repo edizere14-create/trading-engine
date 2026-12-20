@@ -142,6 +142,12 @@ export interface ExecutionPlan {
   forceJitoBundle: boolean;       // backrun trades MUST use Jito
   jitoTipLamports: number;        // dynamic tip amount
   simulation: SimulationResult | null;
+  /**
+   * Called synchronously with the transaction signature after signing and
+   * BEFORE the transaction is broadcast. If it throws, nothing is sent. Used to
+   * persist the signature durably so a crash after submission can be reconciled.
+   */
+  onSigned?: (signature: string) => void;
 }
 
 export type ExecutionStrategy = 'IMMEDIATE' | 'TWAP' | 'VWAP' | 'ICEBERG';
@@ -186,6 +192,8 @@ export interface ExecutionResult {
   slippageBps: number;
   priceImpactBps: number;
   fillAmount: number;
+  /** Exact tokens received by a BUY in base units (decimal string). fillAmount above is a lossy number. */
+  fillAmountRaw?: string;
   feeSOL: number;
   executionTimeMs: number;
   strategy: ExecutionStrategy;
@@ -233,6 +241,8 @@ interface JupiterQuote {
 interface FillVerificationResult {
   verified: boolean;
   actualOutAmount: number;
+  /** BUY only: exact tokens received, base units. */
+  actualOutRaw?: bigint;
   fillRatio: number;
   executedPriceSOL: number;
   feeSOL: number;
@@ -546,6 +556,9 @@ export class ExecutionEngine {
     const tx = VersionedTransaction.deserialize(swapTxBuf);
     tx.sign([wallet]);
 
+    // Persist the signature before anything is broadcast; a throw here aborts the send.
+    plan.onSigned?.(bs58.encode(tx.signatures[0]));
+
     let txSignature: string;
 
     if ((plan.forceJitoBundle || plan.jitoProtection) && this.jitoEndpoint) {
@@ -580,6 +593,7 @@ export class ExecutionEngine {
       slippageBps: plan.maxSlippageBps,
       priceImpactBps: Math.round(priceImpact * 100),
       fillAmount: verification.actualOutAmount,
+      fillAmountRaw: verification.actualOutRaw?.toString(),
       expectedFillAmount,
       fillRatio: verification.fillRatio,
       fillVerified: verification.verified,
@@ -957,6 +971,7 @@ export class ExecutionEngine {
       return {
         verified,
         actualOutAmount,
+        actualOutRaw: outRawBigInt,
         fillRatio,
         executedPriceSOL,
         feeSOL,

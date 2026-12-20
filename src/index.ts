@@ -3,6 +3,12 @@ import { logger } from './core/logger';
 import { bus } from './core/eventBus';
 import { Keypair } from '@solana/web3.js';
 import bs58 from 'bs58';
+import * as nodePath from 'path';
+import { randomUUID } from 'crypto';
+import { ExecutionLedger } from './execution/executionLedger';
+import { readMintInfo } from './execution/tokenInfo';
+import { beginBuy, signedHook, completeBuy, persistOrphanAfterRegistrationFailure } from './execution/buyRecorder';
+import type { EntryFill } from './position/positionManager';
 import axios from 'axios';
 
 import { WalletRegistry } from './registry/walletRegistry';
@@ -75,6 +81,7 @@ let onlineLearner: OnlineLearner | null = null;
 let regimeDetector: HiddenMarkovRegimeDetector | null = null;
 let portfolioOptimizer: PortfolioOptimizer | null = null;
 let executionEngine: ExecutionEngine | null = null;
+let executionLedger: ExecutionLedger | null = null;
 let deployerIntel: DeployerIntelligence | null = null;
 let socialEngine: SocialSignalEngine | null = null;
 let simulator: OnChainSimulator | null = null;
@@ -485,6 +492,24 @@ async function boot(): Promise<void> {
       logger.info('Execution wallet loaded', {
         publicKey: executionWallet.publicKey.toBase58(),
       });
+
+      // Durable execution ledger. A corrupt ledger stops startup: live trading must never run
+      // without a trustworthy record of what was bought and what is still unresolved.
+      executionLedger = new ExecutionLedger(nodePath.join(cfg.DATA_DIR, 'executionLedger.json'));
+      const recovery = executionLedger.recoverAfterCrash();
+      logger.info('Execution ledger loaded', {
+        failedIntents: recovery.failedIntents.length,
+        uncertain: recovery.nowUncertain.length + recovery.alreadyUncertain.length,
+        orphans: recovery.orphans.length,
+      });
+      if (recovery.nowUncertain.length + recovery.alreadyUncertain.length + recovery.orphans.length > 0) {
+        void telegram.send(
+          'EXECUTION LEDGER NEEDS ATTENTION\n' +
+          `Uncertain orders: ${recovery.nowUncertain.length + recovery.alreadyUncertain.length}\n` +
+          `Orphan holdings: ${recovery.orphans.length}\n` +
+          'New orders for those tokens are blocked until reconciled.'
+        );
+      }
     }
   }
 
@@ -667,6 +692,8 @@ async function boot(): Promise<void> {
       allowNoPoolTrades: cfg.ALLOW_NO_POOL_TRADES === 'true',
       onChainPriceFreshMs: cfg.ONCHAIN_PRICE_FRESH_MS,
       pollerGuardPct: cfg.POLLER_GUARD_PCT,
+      // Live: a position may only close after a verified, complete SELL (paper is unchanged).
+      requireVerifiedExit: !cfg.isPaperMode,
     }
   );
   positionManager.start();
@@ -1349,8 +1376,10 @@ async function boot(): Promise<void> {
       }
     }
 
+    let entryFill: EntryFill | undefined;
+
     if (!cfg.isPaperMode) {
-      if (!executionEngine || !executionWallet) {
+      if (!executionEngine || !executionWallet || !executionLedger) {
         bumpGateBlockReason('executionUnavailable');
         logger.error('Autonomous execution blocked: execution engine or wallet unavailable', {
           tokenCA: signal.tokenCA,
@@ -1440,7 +1469,52 @@ async function boot(): Promise<void> {
             simulation,
             urgency
           );
+      // One real BUY = one transaction = one durable ledger record. Chunked strategies would
+      // produce several signatures per record, so they are refused until the ledger supports them.
+      if (plan.strategy !== 'IMMEDIATE') {
+        bumpGateBlockReason('executionUnavailable');
+        logger.warn('Autonomous execution blocked: chunked BUY strategies are not ledger-safe yet', {
+          tokenCA: signal.tokenCA,
+          strategy: plan.strategy,
+        });
+        return;
+      }
+
+      // Durable INTENT first. If the mint cannot be read or the record cannot be written, do not trade.
+      const positionId = randomUUID();
+      let buyEntryId: string;
+      try {
+        const mintInfo = await readMintInfo(cfg.connection, signal.tokenCA);
+        buyEntryId = beginBuy(executionLedger, { positionId, tokenMint: signal.tokenCA, mintInfo }).id;
+      } catch (err) {
+        bumpGateBlockReason('executionUnavailable');
+        logger.error('Autonomous execution blocked: no durable ledger record could be created', {
+          tokenCA: signal.tokenCA,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        void telegram.send(
+          `AUTONOMOUS EXECUTION BLOCKED\nToken: ${signal.tokenCA}\nReason: execution ledger / mint lookup failed`
+        );
+        return;
+      }
+      plan.onSigned = signedHook(executionLedger, buyEntryId);
+
       const result = await executionEngine.execute(plan, executionWallet);
+      const recorded = completeBuy(executionLedger, buyEntryId, result);
+      if (recorded.kind === 'RECORDED') {
+        entryFill = recorded.fill;
+      } else if (recorded.kind === 'ORPHANED' || recorded.kind === 'UNCERTAIN') {
+        const reason = recorded.reason;
+        logger.error('LIVE BUY needs reconciliation: holding may exist without a tracked position', {
+          tokenCA: signal.tokenCA,
+          kind: recorded.kind,
+          reason,
+        });
+        void telegram.send(
+          `LIVE BUY NEEDS RECONCILIATION\nToken: ${signal.tokenCA}\nState: ${recorded.kind}\nReason: ${reason}\nNo automatic sell will be attempted.`
+        );
+        return;
+      }
       if (!result.success) {
         antifragileEngine?.recordJupiterFailure();
         logger.warn('Autonomous execution failed', {
@@ -1476,7 +1550,13 @@ async function boot(): Promise<void> {
     }
 
     // Open the trade
-    const opened = positionManager!.openTrade(signal, survival);
+    let opened = false;
+    let registrationError: string | undefined;
+    try {
+      opened = positionManager!.openTrade(signal, survival, entryFill);
+    } catch (err) {
+      registrationError = err instanceof Error ? err.message : String(err);
+    }
     if (opened) {
       bumpGateMetric('tradeOpened');
       if (signal.poolAddress) {
@@ -1540,11 +1620,24 @@ async function boot(): Promise<void> {
         antifragileEngine.heartbeat();
       }
     } else if (!cfg.isPaperMode) {
+      // A real BUY landed but no position was registered: persist the holding as an orphan.
+      let orphanNote = 'orphan persisted; reconcile manually, it will not be sold automatically';
+      if (entryFill && executionLedger) {
+        const stored = persistOrphanAfterRegistrationFailure(
+          executionLedger,
+          entryFill,
+          signal.tokenCA,
+          registrationError ?? 'openTrade refused the position'
+        );
+        if (!stored.ok) orphanNote = `ORPHAN COULD NOT BE PERSISTED (${stored.error}); tokens: ${entryFill.tokenRaw} base units, tx ${entryFill.signature}`;
+      }
       logger.error('Autonomous signal failed to open a local position after execution checks', {
         tokenCA: signal.tokenCA,
+        error: registrationError,
+        orphan: orphanNote,
       });
       void telegram.send(
-        `AUTONOMOUS WARNING\nToken: ${signal.tokenCA}\nReason: local position tracking failed`
+        `AUTONOMOUS WARNING\nToken: ${signal.tokenCA}\nReason: local position tracking failed\n${orphanNote}`
       );
     }
    } catch (err) {

@@ -24,6 +24,29 @@ interface PositionConfig {
   allowNoPoolTrades?: boolean; // ALLOW_NO_POOL_TRADES: let SINGLE_WALLET trades open without a real pool
   onChainPriceFreshMs?: number; // poller prices are ignored while an on-chain tick is this fresh; 0 (default) = never ignore
   pollerGuardPct?: number;      // a poller price this many percent from the on-chain price is never applied; 0 (default) = off
+  /**
+   * Live trading: a position may only be closed after a verified, complete SELL has been registered
+   * with registerVerifiedExit(). Default false (paper mode closes on the price signal alone).
+   */
+  requireVerifiedExit?: boolean;
+}
+
+/** Proof that a SELL fully closed a position on chain. Produced by SellExecutor, never by a price tick. */
+export interface VerifiedExitProof {
+  ledgerEntryId: string;
+  signature: string;
+  fullyClosed: boolean;
+  soldRaw: string;
+}
+
+/** Real-BUY fill details recorded on the position. Token quantities are base units (digit strings). */
+export interface EntryFill {
+  positionId: string;
+  ledgerEntryId: string;
+  signature: string;
+  tokenRaw: string;
+  decimals: number;
+  tokenProgram: string;
 }
 
 /** The first ticks of each position are logged, so an early stop can be explained afterwards. */
@@ -101,6 +124,8 @@ export class PositionManager {
   private openTokenCAs: Set<string> = new Set();
   private closedPositions: TradePosition[] = [];
   private tradesToday: number = 0;
+  private verifiedExits: Map<string, VerifiedExitProof> = new Map();   // tokenCA → proof of a complete verified SELL
+  private exitBlockedLogAt: Map<string, number> = new Map();           // tokenCA → last time a blocked close was logged
   private config: PositionConfig;
   private monitorInterval: ReturnType<typeof setInterval> | null = null;
   private dailyResetTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -154,7 +179,7 @@ export class PositionManager {
   /**
    * Attempt to open a trade from a signal. Returns true if trade was opened.
    */
-  openTrade(signal: TradeSignal, survival: SurvivalSnapshot): boolean {
+  openTrade(signal: TradeSignal, survival: SurvivalSnapshot, fill?: EntryFill): boolean {
     // Gate: copy-trades need a real pool (backstop for the trade:signal gate)
     if (signal.source === 'SINGLE_WALLET' && !this.config.allowNoPoolTrades && !isValidPoolAddress(signal.poolAddress)) {
       logger.warn('Trade refused: SINGLE_WALLET signal without a real pool address', { tokenCA: signal.tokenCA });
@@ -214,7 +239,7 @@ export class PositionManager {
     const maxHoldMs = signal.overrideMaxHoldMs ?? this.config.maxHoldMs;
 
     const position: TradePosition = {
-      id: randomUUID(),
+      id: fill?.positionId ?? randomUUID(),
       tokenCA: signal.tokenCA,
       mode: this.config.mode,
       entryPriceSOL: signal.entryPriceSOL,
@@ -233,6 +258,15 @@ export class PositionManager {
       isProbe: signal.isProbe,
       priceBasisInvalid: signal.entryPriceSOL === 0,
       entryPriceBasis: signal.entryPriceSOL > 0 ? 'OPEN_PRICE' : undefined,
+      ...(fill
+        ? {
+            entryTokenRaw: fill.tokenRaw,
+            entryDecimals: fill.decimals,
+            entryTokenProgram: fill.tokenProgram,
+            entrySignature: fill.signature,
+            entryLedgerId: fill.ledgerEntryId,
+          }
+        : {}),
     };
 
     this.positions.set(signal.tokenCA, position);
@@ -550,9 +584,35 @@ export class PositionManager {
     };
   }
 
+  /**
+   * Record that a complete SELL was verified on chain for this position. Only a proof with
+   * fullyClosed === true unlocks closing; a partial exit proof is rejected.
+   */
+  registerVerifiedExit(tokenCA: string, proof: VerifiedExitProof): boolean {
+    if (!this.positions.has(tokenCA)) return false;
+    if (!proof.fullyClosed || !proof.signature || !proof.ledgerEntryId) {
+      logger.warn('Verified exit rejected: proof is not a complete, signed, ledgered SELL', { tokenCA });
+      return false;
+    }
+    this.verifiedExits.set(tokenCA, proof);
+    return true;
+  }
+
   private closePosition(tokenCA: string, reason: string, exitPriceSOL?: number): void {
     const position = this.positions.get(tokenCA);
     if (!position) return;
+
+    // INVARIANT (live): no position is marked closed without a verified, complete SELL.
+    if (this.config.requireVerifiedExit && !this.verifiedExits.has(tokenCA)) {
+      const last = this.exitBlockedLogAt.get(tokenCA) ?? 0;
+      if (Date.now() - last > 60_000) {
+        this.exitBlockedLogAt.set(tokenCA, Date.now());
+        logger.error('CLOSE BLOCKED: position stays open until a SELL is verified on chain', { tokenCA, reason });
+      }
+      return;
+    }
+    this.verifiedExits.delete(tokenCA);
+    this.exitBlockedLogAt.delete(tokenCA);
 
     position.status = 'CLOSED';
     position.exitReason = reason;
