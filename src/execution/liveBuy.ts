@@ -9,7 +9,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { ExecutionLedger, LedgerError } from './executionLedger';
+import { ExecutionLedger, LedgerError, EntryContext } from './executionLedger';
 import { beginBuy, signedHook, completeBuy, ExecutedBuy, BuyFill } from './buyRecorder';
 import type { MintInfo } from './tokenInfo';
 import type { ExecutionPlan } from './executionEngine';
@@ -24,10 +24,12 @@ export interface LiveBuyDeps<R extends ExecutedBuy = ExecutedBuy> {
   /** Append-only last-resort record used when the ledger itself cannot be written. */
   incidentFile?: string;
   now?: () => Date;
+  /** Consulted before anything is written or sent. Used to hold live BUYs until startup recovery has succeeded. */
+  buyGate?: () => { allowed: boolean; reason: string };
 }
 
 export type LiveBuyOutcome<R extends ExecutedBuy = ExecutedBuy> =
-  | { kind: 'BLOCKED'; code: 'CHUNKED_STRATEGY' | 'LEDGER_UNAVAILABLE' | 'DUPLICATE'; reason: string }
+  | { kind: 'BLOCKED'; code: 'CHUNKED_STRATEGY' | 'LEDGER_UNAVAILABLE' | 'DUPLICATE' | 'RECOVERY_INCOMPLETE'; reason: string }
   | { kind: 'NOT_EXECUTED'; reason: string; result: R }
   | { kind: 'FILLED'; fill: BuyFill; result: R }
   /** Tokens may be held with no position; recorded durably, blocks the mint until reconciled. */
@@ -47,9 +49,15 @@ export type LiveBuyOutcome<R extends ExecutedBuy = ExecutedBuy> =
 
 export async function runLiveBuy<R extends ExecutedBuy>(
   deps: LiveBuyDeps<R>,
-  p: { positionId: string; tokenMint: string; plan: ExecutionPlan }
+  p: { positionId: string; tokenMint: string; plan: ExecutionPlan; entryContext?: EntryContext }
 ): Promise<LiveBuyOutcome<R>> {
   const { ledger } = deps;
+
+  // No new exposure until the last run has been reconciled with the chain.
+  if (deps.buyGate) {
+    const gate = deps.buyGate();
+    if (!gate.allowed) return { kind: 'BLOCKED', code: 'RECOVERY_INCOMPLETE', reason: gate.reason };
+  }
 
   // One real BUY = one transaction = one ledger record. Chunked strategies need several signatures.
   if (p.plan.strategy !== 'IMMEDIATE') {
@@ -60,7 +68,7 @@ export async function runLiveBuy<R extends ExecutedBuy>(
   let entryId: string;
   try {
     const mintInfo = await deps.readMint(p.tokenMint);
-    entryId = beginBuy(ledger, { positionId: p.positionId, tokenMint: p.tokenMint, mintInfo }).id;
+    entryId = beginBuy(ledger, { positionId: p.positionId, tokenMint: p.tokenMint, mintInfo, entryContext: p.entryContext }).id;
   } catch (err) {
     const code = err instanceof LedgerError && err.code === 'DUPLICATE' ? 'DUPLICATE' : 'LEDGER_UNAVAILABLE';
     return { kind: 'BLOCKED', code, reason: (err as Error).message };

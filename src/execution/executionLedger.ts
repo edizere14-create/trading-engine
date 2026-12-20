@@ -62,6 +62,37 @@ export interface FillRecord {
   partial?: boolean;
 }
 
+/**
+ * What is needed to rebuild a position (and its cost basis) after a restart. Recorded on the BUY at
+ * INTENT time, before anything is signed. costBasisSOL is the PLANNED spend: the engine does not report
+ * the measured amount, so it is a sizing figure, not an on-chain measurement.
+ */
+export interface EntryContext {
+  entryPriceSOL: number;
+  costBasisSOL: number;
+  sizeUSD: number;
+  entryTimestamp: string;
+  sourceWallets: string[];
+  maxHoldMs: number;
+  stopLossPct: number;
+  poolAddress?: string;
+  source?: string;
+}
+
+export function validateEntryContext(c: unknown): string | null {
+  if (!c || typeof c !== 'object') return 'entry context is not an object';
+  const x = c as Record<string, unknown>;
+  const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+  if (!finite(x.entryPriceSOL) || x.entryPriceSOL < 0) return 'entryPriceSOL must be a finite number >= 0';
+  if (!finite(x.costBasisSOL) || x.costBasisSOL <= 0) return 'costBasisSOL must be a finite number > 0';
+  if (!finite(x.sizeUSD) || x.sizeUSD < 0) return 'sizeUSD must be a finite number >= 0';
+  if (typeof x.entryTimestamp !== 'string' || Number.isNaN(Date.parse(x.entryTimestamp))) return 'entryTimestamp must be an ISO date';
+  if (!Array.isArray(x.sourceWallets) || x.sourceWallets.some((w) => typeof w !== 'string')) return 'sourceWallets must be strings';
+  if (!finite(x.maxHoldMs) || x.maxHoldMs <= 0) return 'maxHoldMs must be a finite number > 0';
+  if (!finite(x.stopLossPct) || x.stopLossPct <= 0 || x.stopLossPct >= 1) return 'stopLossPct must be between 0 and 1';
+  return null;
+}
+
 export interface LedgerEntry {
   id: string;
   kind: LedgerKind;
@@ -78,6 +109,8 @@ export interface LedgerEntry {
   minOutLamports: string | null;
   balanceBeforeRaw: string | null;
   lastValidBlockHeight: number | null;
+  /** BUY only: what is needed to rebuild the position after a restart. Absent on entries written before this field existed. */
+  entryContext?: EntryContext | null;
   note: string | null;
   createdAt: string;
   updatedAt: string;
@@ -123,6 +156,8 @@ export interface BeginParams {
   decimals: number;
   tokenProgram: string;
   minOutLamports?: bigint | string | null;
+  /** BUY only. Validated; an invalid context refuses the order rather than being stored. */
+  entryContext?: EntryContext;
   note?: string;
 }
 
@@ -181,6 +216,10 @@ function validateEntryShape(id: string, e: unknown): string | null {
   if (typeof x.decimals !== 'number' || !Number.isInteger(x.decimals)) return 'decimals is not an integer';
   if (typeof x.tokenProgram !== 'string') return 'missing token program';
   if (!Array.isArray(x.history)) return 'missing history';
+  if (x.entryContext !== null && x.entryContext !== undefined) {
+    const problem = validateEntryContext(x.entryContext);
+    if (problem) return problem;
+  }
   if (x.fill !== null && x.fill !== undefined) {
     const f = x.fill as Record<string, unknown>;
     if (typeof f.tokenRaw !== 'string' || !/^[0-9]+$/.test(f.tokenRaw)) return 'fill.tokenRaw is not a base-unit digit string';
@@ -386,6 +425,11 @@ export class ExecutionLedger {
     if (params.kind === 'SELL' && !params.positionId) {
       throw new LedgerError('INVALID', 'a SELL must reference a position');
     }
+    if (params.entryContext !== undefined) {
+      if (params.kind !== 'BUY') throw new LedgerError('INVALID', 'only a BUY carries an entry context');
+      const problem = validateEntryContext(params.entryContext);
+      if (problem) throw new LedgerError('INVALID', `invalid entry context: ${problem}`);
+    }
 
     for (const e of this.entries.values()) {
       if (e.tokenMint !== params.tokenMint) continue;
@@ -419,6 +463,7 @@ export class ExecutionLedger {
       minOutLamports: params.minOutLamports == null ? null : parseRawAmount(params.minOutLamports, { allowZero: true }).toString(),
       balanceBeforeRaw: null,
       lastValidBlockHeight: null,
+      entryContext: params.entryContext ? structuredClone(params.entryContext) : null,
       note: params.note ?? null,
       createdAt: at,
       updatedAt: at,

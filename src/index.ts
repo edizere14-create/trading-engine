@@ -10,7 +10,7 @@ import { readMintInfo } from './execution/tokenInfo';
 import { persistOrphanAfterRegistrationFailure } from './execution/buyRecorder';
 import { runLiveBuy, registerPosition } from './execution/liveBuy';
 import { resolveLiveExecution } from './execution/liveGate';
-import { OrderReconciler } from './execution/orderReconciler';
+import { RecoveryGate, runStartupRecovery, openLedger } from './execution/positionRecovery';
 import { createChainReader } from './execution/chainReader';
 import type { EntryFill } from './position/positionManager';
 import axios from 'axios';
@@ -40,7 +40,7 @@ import { EquityCurveController } from './equity/equityCurveController';
 import { MicrostructureFeatureExtractor } from './microstructure/featureExtractor';
 import { ReplaySimulator } from './replay/replaySimulator';
 import { JournalEntry } from './journal/journalTypes';
-import { TradeRecord, ExitMode, TokenSafetyResult, EdgeName, DeployerTier } from './core/types';
+import { TradePosition, TradeRecord, ExitMode, TokenSafetyResult, EdgeName, DeployerTier } from './core/types';
 import { DataSync } from './core/dataSync';
 import * as fs from 'fs';
 
@@ -88,6 +88,8 @@ let executionEngine: ExecutionEngine | null = null;
 let executionLedger: ExecutionLedger | null = null;
 /** Set when a live BUY could not be made durable: no further live BUYs until a restart and a human look. */
 let liveBuysHalted = false;
+/** Live BUYs stay blocked until startup recovery has reconciled the ledger with the wallet. */
+const recoveryGate = new RecoveryGate();
 let deployerIntel: DeployerIntelligence | null = null;
 let socialEngine: SocialSignalEngine | null = null;
 let simulator: OnChainSimulator | null = null;
@@ -508,40 +510,20 @@ async function boot(): Promise<void> {
 
       // Durable execution ledger. A corrupt ledger stops startup: live trading must never run
       // without a trustworthy record of what was bought and what is still unresolved.
-      executionLedger = new ExecutionLedger(nodePath.join(cfg.DATA_DIR, 'executionLedger.json'), {
+      const opened = openLedger(nodePath.join(cfg.DATA_DIR, 'executionLedger.json'), {
         onDurabilityWarning: (kind, message) => {
           logger.error('EXECUTION LEDGER DURABILITY WARNING', { kind, message });
           void telegram.send(`EXECUTION LEDGER DURABILITY WARNING\n${kind}: ${message}\nWrites are still succeeding, but crash-safety is reduced. Check the data disk.`);
         },
       });
-      const recovery = executionLedger.recoverAfterCrash();
-      logger.info('Execution ledger loaded', {
-        failedIntents: recovery.failedIntents.length,
-        uncertain: recovery.nowUncertain.length + recovery.alreadyUncertain.length,
-        orphans: recovery.orphans.length,
-      });
-      if (recovery.nowUncertain.length + recovery.alreadyUncertain.length + recovery.orphans.length > 0) {
-        void telegram.send(
-          'EXECUTION LEDGER NEEDS ATTENTION\n' +
-          `Uncertain orders: ${recovery.nowUncertain.length + recovery.alreadyUncertain.length}\n` +
-          `Orphan holdings: ${recovery.orphans.length}\n` +
-          'New orders for those tokens are blocked until reconciled.'
-        );
+      if (!opened.ok) {
+        logger.error('EXECUTION LEDGER UNUSABLE: startup stopped', { code: opened.code, message: opened.message });
+        void telegram.send(`EXECUTION LEDGER UNUSABLE (${opened.code})\nStartup stopped. Nothing was traded.\n${opened.message}`);
+        throw new Error(`execution ledger unusable (${opened.code}): ${opened.message}`);
       }
-      // Read-only: resolves uncertain BUYs only on transaction-status AND wallet-balance evidence.
-      const reconciler = new OrderReconciler(executionLedger, createChainReader(cfg.connection, executionWallet.publicKey.toBase58()));
-      void reconciler.reconcileAll().then((reports) => {
-        for (const r of reports) {
-          logger.warn('Uncertain order reconciliation', r as unknown as Record<string, unknown>);
-        }
-        const stuck = reports.filter((r) => r.outcome === 'STILL_UNCERTAIN');
-        if (stuck.length > 0) {
-          void telegram.send(
-            `UNCERTAIN ORDERS STILL UNRESOLVED: ${stuck.length}\n` +
-            stuck.map((r) => `${r.kind} ${r.tokenMint}: ${r.reason}`).join('\n').slice(0, 1500)
-          );
-        }
-      }).catch((err) => logger.error('Order reconciliation failed', { error: err instanceof Error ? err.message : String(err) }));
+      executionLedger = opened.ledger;
+      // Crash recovery, order reconciliation and position recovery run once the position manager and
+      // streams exist (see runPositionRecovery below). Until then recoveryGate holds every live BUY.
     }
   }
 
@@ -1515,8 +1497,25 @@ async function boot(): Promise<void> {
           readMint: (mint) => readMintInfo(cfg.connection, mint),
           execute: (livePlan) => executionEngine!.execute(livePlan, executionWallet!),
           incidentFile: nodePath.join(cfg.DATA_DIR, 'executionIncidents.log'),
+          buyGate: recoveryGate.buyGate,
         },
-        { positionId: randomUUID(), tokenMint: signal.tokenCA, plan }
+        {
+          positionId: randomUUID(),
+          tokenMint: signal.tokenCA,
+          plan,
+          // What a restart needs to rebuild this position and its cost basis. costBasisSOL is the planned spend.
+          entryContext: {
+            entryPriceSOL: signal.entryPriceSOL,
+            costBasisSOL: amountSOL,
+            sizeUSD: amountSOL * getSolPrice(),
+            entryTimestamp: new Date().toISOString(),
+            sourceWallets: [signal.triggerWallet, ...signal.clusterWallets.filter((w) => w !== signal.triggerWallet)],
+            maxHoldMs: signal.overrideMaxHoldMs ?? cfg.TRADE_MAX_HOLD_MS,
+            stopLossPct: cfg.TRADE_STOP_LOSS_PCT,
+            poolAddress: signal.poolAddress,
+            source: signal.source,
+          },
+        }
       );
 
       if (outcome.kind === 'BLOCKED') {
@@ -1819,6 +1818,40 @@ async function boot(): Promise<void> {
 
   // ── TRADE EVENT HANDLERS ─────────────────────────────────
 
+  const attachPositionStreams = (position: TradePosition): void => {
+    // HybridPowerPlay: track this token through bonding curve lifecycle
+    if (hybridPowerPlay) {
+      hybridPowerPlay.trackToken(position.tokenCA, position.sourceWallets);
+    }
+    // Subscribe to pool swap events for reserve-based price tracking
+    if (poolPriceStream) {
+      const poolAddr = getTokenPoolAddress(position.tokenCA);
+      if (poolAddr) {
+        poolPriceStream.subscribe(poolAddr, position.tokenCA);
+      } else {
+        logger.warn('[PoolPriceStream] No pool address for token — using swap-print pricing', {
+          tokenCA: position.tokenCA,
+        });
+      }
+    }
+    if (poolVaultStream) {
+      const vaultPoolAddr = getTokenPoolAddress(position.tokenCA);
+      if (vaultPoolAddr) {
+        poolVaultStream.subscribe(vaultPoolAddr, position.tokenCA);
+      }
+    }
+  };
+
+  // A position rebuilt from the ledger after a restart: price tracking resumes, no "opened" journal entry.
+  bus.on('position:restored', (position) => {
+    logger.warn('═══ POSITION RESTORED FROM LEDGER ═══', {
+      id: position.id,
+      tokenCA: position.tokenCA,
+      remainingTokenRaw: position.restoredFromLedger?.remainingTokenRaw,
+    });
+    attachPositionStreams(position);
+  });
+
   bus.on('position:opened', (position) => {
     logger.info('═══ TRADE OPENED ═══', {
       id: position.id,
@@ -1845,28 +1878,7 @@ async function boot(): Promise<void> {
       winRate: (stats.winRate * 100).toFixed(1) + '%',
     });
 
-    // HybridPowerPlay: track this token through bonding curve lifecycle
-    if (hybridPowerPlay) {
-      hybridPowerPlay.trackToken(position.tokenCA, position.sourceWallets);
-    }
-
-    // Subscribe to pool swap events for reserve-based price tracking
-    if (poolPriceStream) {
-      const poolAddr = getTokenPoolAddress(position.tokenCA);
-      if (poolAddr) {
-        poolPriceStream.subscribe(poolAddr, position.tokenCA);
-      } else {
-        logger.warn('[PoolPriceStream] No pool address for token — using swap-print pricing', {
-          tokenCA: position.tokenCA,
-        });
-      }
-    }
-    if (poolVaultStream) {
-      const vaultPoolAddr = getTokenPoolAddress(position.tokenCA);
-      if (vaultPoolAddr) {
-        poolVaultStream.subscribe(vaultPoolAddr, position.tokenCA);
-      }
-    }
+    attachPositionStreams(position);
   });
 
   bus.on('position:tierClosed', (pc) => {
@@ -2246,6 +2258,40 @@ async function boot(): Promise<void> {
       recommendation: result.recommendation,
     });
   });
+
+  // 6b. Live only: rebuild positions from verified ledger records and compare them with the wallet.
+  // Read-only: nothing is sold or sent. Live BUYs stay blocked until a pass completes with no blockers.
+  if (!cfg.isPaperMode && liveGate.enabled && executionLedger && executionWallet) {
+    const ledger = executionLedger;
+    const chain = createChainReader(cfg.connection, executionWallet.publicKey.toBase58());
+    let firstRun = true;
+    let lastAlert = '';
+    const runPositionRecovery = async (): Promise<void> => {
+      const res = await runStartupRecovery({ ledger, chain, positions: positionManager!, gate: recoveryGate, firstRun });
+      firstRun = false;
+      const report = res.report;
+      const summary = report
+        ? `${report.status}: restored ${report.positions.filter((x) => x.outcome === 'RESTORED').length}, unknown holdings ${report.unknownHoldings.length}, blockers ${report.blockers.length}`
+        : 'FAILED';
+      logger.warn('Startup position recovery', { summary, blockers: report?.blockers.slice(0, 10), crash: res.crash });
+      if (summary !== lastAlert) {
+        lastAlert = summary;
+        void telegram.send(
+          `POSITION RECOVERY ${summary}\n` +
+          (report?.blockers.slice(0, 8).map((b) => `${b.code} ${b.tokenMint ?? ''} ${b.detail}`).join('\n') ?? 'see logs') +
+          (recoveryGate.complete ? '' : '\nLive BUYs are blocked until recovery completes.')
+        );
+      }
+    };
+    await runPositionRecovery();
+    if (!recoveryGate.complete) {
+      const retry = setInterval(() => {
+        if (recoveryGate.complete) { clearInterval(retry); return; }
+        void runPositionRecovery().catch((err) => logger.error('Position recovery retry failed', { error: err instanceof Error ? err.message : String(err) }));
+      }, 120_000);
+      retry.unref?.();
+    }
+  }
 
   // 7. Start ingestion streams (with backup connection for failover)
   // Stagger startup to avoid simultaneous WS connections triggering 429s

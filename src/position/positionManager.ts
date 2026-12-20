@@ -49,6 +49,27 @@ export interface EntryFill {
   tokenProgram: string;
 }
 
+/** Everything needed to rebuild one open live position from verified ledger records. */
+export interface RestorePositionInput {
+  positionId: string;
+  tokenCA: string;
+  ledgerEntryId: string;
+  signature: string;
+  decimals: number;
+  tokenProgram: string;
+  /** Verified BUY quantity and what is still held after verified SELLs (base units, digit strings). */
+  originalTokenRaw: string;
+  remainingTokenRaw: string;
+  entryPriceSOL: number;
+  costBasisSOL: number;
+  sizeUSD: number;
+  entryTimestamp: Date;
+  sourceWallets: string[];
+  maxHoldMs: number;
+  stopLossPct: number;
+  recoveredAt: Date;
+}
+
 /** The first ticks of each position are logged, so an early stop can be explained afterwards. */
 const TICK_LOG_LIMIT = 3;
 
@@ -291,6 +312,72 @@ export class PositionManager {
     });
 
     return true;
+  }
+
+  /**
+   * Rebuild an open position that a previous run bought and verified. Never used for new trades:
+   * it applies none of openTrade's entry gates, does not count toward today's trades, and refuses to
+   * overwrite an existing position, so running recovery twice cannot duplicate anything.
+   */
+  restorePosition(input: RestorePositionInput): boolean {
+    if (this.positions.has(input.tokenCA) || this.openTokenCAs.has(input.tokenCA)) return false;
+    for (const p of this.positions.values()) if (p.id === input.positionId) return false;
+
+    const original = BigInt(input.originalTokenRaw);
+    const remaining = BigInt(input.remainingTokenRaw);
+    if (original <= 0n || remaining <= 0n || remaining > original) return false;
+
+    // The share still held keeps its share of the cost; take-profit tiers already used are not offered again.
+    const heldFraction = Number((remaining * 1_000_000n) / original) / 1_000_000;
+    const soldFraction = 1 - heldFraction;
+    let cumulative = 0;
+    const tiers = this.buildExitTiers().map((t) => {
+      cumulative += t.pct;
+      return cumulative <= soldFraction + 1e-9 ? { ...t, triggered: true, triggeredAt: input.recoveredAt } : t;
+    });
+
+    const position: TradePosition = {
+      id: input.positionId,
+      tokenCA: input.tokenCA,
+      mode: this.config.mode,
+      entryPriceSOL: input.entryPriceSOL,
+      entryTimestamp: input.entryTimestamp,
+      sizeSOL: input.costBasisSOL * heldFraction,
+      sizeUSD: input.sizeUSD * heldFraction,
+      sourceWallets: input.sourceWallets,
+      reBuyCount: 0,
+      maxHoldMs: input.maxHoldMs,
+      stopLossPct: input.stopLossPct,
+      takeProfitTiers: tiers,
+      peakPriceSOL: input.entryPriceSOL,
+      lastPriceSOL: input.entryPriceSOL,
+      lastCheckedAt: input.recoveredAt,
+      status: 'OPEN',
+      priceBasisInvalid: input.entryPriceSOL === 0,
+      entryPriceBasis: input.entryPriceSOL > 0 ? 'OPEN_PRICE' : undefined,
+      entryTokenRaw: input.originalTokenRaw,
+      entryDecimals: input.decimals,
+      entryTokenProgram: input.tokenProgram,
+      entrySignature: input.signature,
+      entryLedgerId: input.ledgerEntryId,
+      restoredFromLedger: {
+        originalTokenRaw: input.originalTokenRaw,
+        remainingTokenRaw: input.remainingTokenRaw,
+        recoveredAt: input.recoveredAt.toISOString(),
+      },
+    };
+    this.positions.set(input.tokenCA, position);
+    this.openTokenCAs.add(input.tokenCA);
+    bus.emit('position:restored', position);
+    logger.warn('Position RESTORED from the execution ledger', {
+      id: position.id, tokenCA: input.tokenCA, remainingTokenRaw: input.remainingTokenRaw, originalTokenRaw: input.originalTokenRaw,
+    });
+    return true;
+  }
+
+  hasPositionId(positionId: string): boolean {
+    for (const p of this.positions.values()) if (p.id === positionId) return true;
+    return false;
   }
 
   /** `observedAt` is when the price was actually read from the chain, if the source knows (else now). */

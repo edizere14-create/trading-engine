@@ -334,6 +334,8 @@ export interface TradePosition {
   entryTokenProgram?: string;
   entrySignature?: string;
   entryLedgerId?: string;
+  /** Set when the position was rebuilt from the execution ledger after a restart. Quantities are base units. */
+  restoredFromLedger?: { originalTokenRaw: string; remainingTokenRaw: string; recoveredAt: string };
 
   // v2 sniper fields
   priceBasisInvalid?: boolean;

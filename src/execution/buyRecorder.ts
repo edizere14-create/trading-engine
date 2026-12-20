@@ -11,7 +11,7 @@
  * An orphan is never sold by code; a human reconciles it.
  */
 
-import { ExecutionLedger, LedgerEntry } from './executionLedger';
+import { ExecutionLedger, LedgerEntry, EntryContext } from './executionLedger';
 import { MintInfo } from './tokenInfo';
 import { parseRawAmount } from './tokenUnits';
 
@@ -45,7 +45,7 @@ export type CompleteBuyOutcome =
 
 export function beginBuy(
   ledger: ExecutionLedger,
-  p: { positionId: string; tokenMint: string; mintInfo: MintInfo; expectedRaw?: bigint }
+  p: { positionId: string; tokenMint: string; mintInfo: MintInfo; expectedRaw?: bigint; entryContext?: EntryContext }
 ): LedgerEntry {
   return ledger.begin({
     kind: 'BUY',
@@ -54,6 +54,7 @@ export function beginBuy(
     rawAmount: p.expectedRaw ?? 0n,
     decimals: p.mintInfo.decimals,
     tokenProgram: p.mintInfo.tokenProgram,
+    entryContext: p.entryContext,
   });
 }
 
@@ -62,6 +63,12 @@ export function signedHook(ledger: ExecutionLedger, entryId: string): (signature
   return (signature) => {
     ledger.transition(entryId, 'SIGNED', { signature });
   };
+}
+
+/** The planned spend in lamports (cost basis), or '0' when no entry context was recorded. Not a measured amount. */
+function plannedLamports(entry: LedgerEntry): string {
+  const sol = entry.entryContext?.costBasisSOL;
+  return sol !== undefined && Number.isFinite(sol) && sol > 0 ? Math.round(sol * 1e9).toString() : '0';
 }
 
 export function completeBuy(ledger: ExecutionLedger, entryId: string, result: ExecutedBuy, at: Date = new Date()): CompleteBuyOutcome {
@@ -114,7 +121,7 @@ export function completeBuy(ledger: ExecutionLedger, entryId: string, result: Ex
     confirmation: { evidence: 'CONFIRMED_ONCHAIN', status: 'confirmed', checkedAt: iso },
   });
   ledger.transition(entryId, 'VERIFIED', {
-    fill: { tokenRaw: raw.toString(), lamports: '0', feeLamports: result.feeSOL !== undefined ? Math.round(result.feeSOL * 1e9).toString() : undefined },
+    fill: { tokenRaw: raw.toString(), lamports: plannedLamports(entry), feeLamports: result.feeSOL !== undefined ? Math.round(result.feeSOL * 1e9).toString() : undefined },
     note: `BUY verified, fillRatio ${(result.fillRatio ?? 0).toFixed(3)}`,
   });
   return {

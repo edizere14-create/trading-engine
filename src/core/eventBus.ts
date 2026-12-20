@@ -41,6 +41,7 @@ export interface EngineEvents {
   // Trade signal events
   'trade:signal':          TradeSignal;
   'position:opened':       TradePosition;
+  'position:restored':     TradePosition;
   'position:closed':       TradePosition;
   'position:tierClosed':   PartialClose;
   'vault:drained':         { tokenCA: string; dropPct: number; exitPriceSOL?: number };
