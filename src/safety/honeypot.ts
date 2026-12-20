@@ -60,6 +60,12 @@ export interface HoneypotResult {
   passed: boolean;
   classification: HoneypotClassification;
   sellQuoteSlippagePct?: number;
+  /**
+   * True when the caller cancelled the check (see the `signal` parameter of
+   * checkHoneypotWithDeferredProbe). A skipped result is never a pass and says
+   * nothing about the token: the classification is a placeholder, not a finding.
+   */
+  skipped?: boolean;
   durationMs: number;
 }
 
@@ -84,6 +90,7 @@ type QuoteOutcome =
   | { kind: 'timeout' }        // Promise.race timeout sentinel
   | { kind: 'breaker-open' }   // antifragile circuit denied call
   | { kind: 'malformed' }      // 2xx but priceImpactPct unparseable
+  | { kind: 'cancelled' }      // caller aborted; says nothing about Jupiter or the token
   | { kind: 'error' };         // 5xx, network, other (records breaker failure)
 
 async function fetchJupiterQuote(
@@ -91,7 +98,12 @@ async function fetchJupiterQuote(
   testAmountLamports: bigint,
   budgetMs: number,
   antifragile?: AntifragileEngine,
+  signal?: AbortSignal,
 ): Promise<QuoteOutcome> {
+  if (signal?.aborted) {
+    return { kind: 'cancelled' };
+  }
+
   if (antifragile && !antifragile.canUseJupiter()) {
     return { kind: 'breaker-open' };
   }
@@ -109,11 +121,25 @@ async function fetchJupiterQuote(
     timeoutHandle = setTimeout(() => resolve('TIMEOUT'), budgetMs);
   });
 
+  // Hard wall for cancellation, like the budget above: do not rely on the HTTP client alone.
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<'ABORTED'>((resolve) => {
+    if (signal) {
+      onAbort = () => resolve('ABORTED');
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+
   try {
     const result = await Promise.race([
-      axios.get<JupiterQuoteResponse>(url, { params, timeout: budgetMs }),
+      axios.get<JupiterQuoteResponse>(url, { params, timeout: budgetMs, signal }),
       budgetPromise,
+      abortPromise,
     ]);
+
+    if (result === 'ABORTED') {
+      return { kind: 'cancelled' };
+    }
 
     if (result === 'TIMEOUT') {
       return { kind: 'timeout' };
@@ -128,6 +154,12 @@ async function fetchJupiterQuote(
 
     return { kind: 'ok', priceImpactPct };
   } catch (err) {
+    // A request we cancelled ourselves fails with no response. It is not a Jupiter fault and must
+    // not count against the circuit breaker.
+    if (signal?.aborted) {
+      return { kind: 'cancelled' };
+    }
+
     const status = (err as AxiosError)?.response?.status;
 
     if (typeof status === 'number' && status >= 400 && status < 500) {
@@ -140,6 +172,7 @@ async function fetchJupiterQuote(
     return { kind: 'error' };
   } finally {
     if (timeoutHandle) clearTimeout(timeoutHandle);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
   }
 }
 
@@ -168,6 +201,9 @@ function mapOutcome(
         : { passed: true,  classification: 'CLEAN',       sellQuoteSlippagePct: outcome.priceImpactPct, durationMs };
     case 'no-route':
       return { passed: false, classification: noRouteAs, durationMs };
+    case 'cancelled':
+      // Never a pass, and never evidence about the token: the caller already has its verdict.
+      return { passed: false, classification: 'INDEX_LAG', skipped: true, durationMs };
     default:
       // timeout, breaker-open, malformed, error all map to INDEX_LAG
       return { passed: false, classification: 'INDEX_LAG', durationMs };
@@ -204,6 +240,12 @@ export async function checkHoneypot(
  * deferredProbeDelayMs is parameterized for test injection (small values
  * in unit tests, default 5000ms in production). Threading this through
  * upper layers is intentionally avoided; integration tests use fake timers.
+ *
+ * `signal` lets the caller stop waiting once it no longer needs the answer (Phase B
+ * aborts it when token safety has already rejected the token). Cancelling skips the
+ * remaining wait and the re-probe, never touches the circuit breaker, and resolves
+ * with { passed: false, skipped: true } instead of rejecting. A cancelled check is
+ * not a pass. Without a signal the behaviour is unchanged.
  */
 export async function checkHoneypotWithDeferredProbe(
   tokenCA: string,
@@ -211,19 +253,42 @@ export async function checkHoneypotWithDeferredProbe(
   budgetMs: number,
   antifragile?: AntifragileEngine,
   deferredProbeDelayMs: number = DEFERRED_PROBE_DELAY_MS,
+  signal?: AbortSignal,
 ): Promise<HoneypotResult> {
   const start = performance.now();
 
-  const firstOutcome = await fetchJupiterQuote(tokenCA, testAmountLamports, budgetMs, antifragile);
+  const firstOutcome = await fetchJupiterQuote(tokenCA, testAmountLamports, budgetMs, antifragile, signal);
 
   if (firstOutcome.kind !== 'no-route') {
     return mapOutcome(firstOutcome, start, 'INDEX_LAG');
   }
 
   // 4xx at T0 — wait past the indexing tail, then re-probe.
-  await new Promise((resolve) => setTimeout(resolve, deferredProbeDelayMs));
+  const waited = await sleepUnlessAborted(deferredProbeDelayMs, signal);
+  if (!waited) {
+    return mapOutcome({ kind: 'cancelled' }, start, 'NOT_ROUTABLE');
+  }
 
-  const secondOutcome = await fetchJupiterQuote(tokenCA, testAmountLamports, budgetMs, antifragile);
+  const secondOutcome = await fetchJupiterQuote(tokenCA, testAmountLamports, budgetMs, antifragile, signal);
 
   return mapOutcome(secondOutcome, start, 'NOT_ROUTABLE');
+}
+
+/** Resolves true after `ms`, or false as soon as `signal` aborts. Never rejects. */
+function sleepUnlessAborted(ms: number, signal?: AbortSignal): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    if (signal?.aborted) {
+      resolve(false);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }

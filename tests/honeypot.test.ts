@@ -290,3 +290,106 @@ describe('checkHoneypotWithDeferredProbe', () => {
     });
   });
 });
+
+describe('checkHoneypotWithDeferredProbe cancellation', () => {
+  const LONG_DELAY = 60_000; // only an abort can end the wait inside the test timeout
+
+  it('abort during the deferred wait: no re-probe, resolves skipped, breaker untouched', async () => {
+    const breaker = makeBreaker();
+    mockedAxios.get.mockRejectedValueOnce(makeAxiosError(404));
+    const controller = new AbortController();
+
+    const pending = checkHoneypotWithDeferredProbe(
+      TOKEN_CA, TEST_AMOUNT, BUDGET_MS, breaker, LONG_DELAY, controller.signal,
+    );
+    setTimeout(() => controller.abort(), 20);
+    const result = await pending;
+
+    expect(result.passed).toBe(false);
+    expect(result.skipped).toBe(true);
+    expect(mockedAxios.get).toHaveBeenCalledTimes(1);
+    expect(breaker.recordJupiterFailure).not.toHaveBeenCalled();
+  });
+
+  it('abort during the first in-flight probe: resolves skipped, signal passed to axios, breaker untouched', async () => {
+    const breaker = makeBreaker();
+    mockedAxios.get.mockImplementationOnce(() => new Promise(() => { /* never answers */ }));
+    const controller = new AbortController();
+
+    const pending = checkHoneypotWithDeferredProbe(
+      TOKEN_CA, TEST_AMOUNT, 10_000, breaker, LONG_DELAY, controller.signal,
+    );
+    setTimeout(() => controller.abort(), 20);
+    const result = await pending;
+
+    expect(result.skipped).toBe(true);
+    expect(result.passed).toBe(false);
+    expect(mockedAxios.get).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ signal: controller.signal }),
+    );
+    expect(breaker.recordJupiterFailure).not.toHaveBeenCalled();
+    expect(breaker.recordJupiterSuccess).not.toHaveBeenCalled();
+  });
+
+  it('a request that rejects because it was cancelled is not a Jupiter failure', async () => {
+    const breaker = makeBreaker();
+    const controller = new AbortController();
+    mockedAxios.get.mockImplementationOnce((_url, config) => new Promise((_resolve, reject) => {
+      (config?.signal as AbortSignal | undefined)?.addEventListener('abort', () => reject(new Error('canceled')));
+    }));
+
+    const pending = checkHoneypotWithDeferredProbe(
+      TOKEN_CA, TEST_AMOUNT, 10_000, breaker, LONG_DELAY, controller.signal,
+    );
+    setTimeout(() => controller.abort(), 20);
+    const result = await pending;
+
+    expect(result.skipped).toBe(true);
+    expect(breaker.recordJupiterFailure).not.toHaveBeenCalled();
+  });
+
+  it('aborted while the request is being issued and the client throws: not a Jupiter failure', async () => {
+    const breaker = makeBreaker();
+    const controller = new AbortController();
+    mockedAxios.get.mockImplementationOnce(() => {
+      controller.abort();
+      throw new Error('client threw after the abort');
+    });
+
+    const result = await checkHoneypotWithDeferredProbe(
+      TOKEN_CA, TEST_AMOUNT, BUDGET_MS, breaker, LONG_DELAY, controller.signal,
+    );
+
+    expect(result.skipped).toBe(true);
+    expect(breaker.recordJupiterFailure).not.toHaveBeenCalled();
+  });
+
+  it('already aborted: makes no request at all', async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    const result = await checkHoneypotWithDeferredProbe(
+      TOKEN_CA, TEST_AMOUNT, BUDGET_MS, undefined, LONG_DELAY, controller.signal,
+    );
+
+    expect(result.skipped).toBe(true);
+    expect(mockedAxios.get).not.toHaveBeenCalled();
+  });
+
+  it('a signal that is never aborted changes nothing: 4xx then a good quote is still CLEAN', async () => {
+    const controller = new AbortController();
+    mockedAxios.get
+      .mockRejectedValueOnce(makeAxiosError(404))
+      .mockResolvedValueOnce(makeAxiosResponse('5.0'));
+
+    const result = await checkHoneypotWithDeferredProbe(
+      TOKEN_CA, TEST_AMOUNT, BUDGET_MS, undefined, 10, controller.signal,
+    );
+
+    expect(result.passed).toBe(true);
+    expect(result.classification).toBe('CLEAN');
+    expect(result.skipped).toBeUndefined();
+    expect(mockedAxios.get).toHaveBeenCalledTimes(2);
+  });
+});

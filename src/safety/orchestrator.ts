@@ -7,8 +7,10 @@
  * from being burned on candidates we can already reject for free.
  *
  * If Phase A passes, Phase B runs (mintAuthority, freezeAuthority,
- * holderConcentration, lpLock, honeypot, deployerBlacklist) with a
- * 2500ms parallel budget enforced internally.
+ * holderConcentration, lpLock, honeypot, deployerBlacklist) in parallel. The
+ * 2500ms budget caps the token-safety check and is the per-request budget of
+ * the honeypot probe; it is not a cap on Phase B as a whole (the honeypot's
+ * deferred re-probe adds a fixed 5 s wait, see phaseB.ts).
  *
  * Policy decisions live here, not in the phases:
  *   - PHASE_B_BUDGET_MS = 2500: tunable from soak data without touching

@@ -92,7 +92,8 @@ export interface SafetyCheckTrace {
   holderConcentration:  { passed: boolean; topPct: number; unavailable?: boolean; error?: string };
   scammyName:           { passed: boolean };
   deployerBlacklist:    { passed: boolean };
-  honeypot:             { passed: boolean; classification: HoneypotClassification; sellQuoteSlippagePct?: number };
+  /** `skipped`: the probe was cancelled because another check had already rejected the token; the classification is then a placeholder. */
+  honeypot:             { passed: boolean; classification: HoneypotClassification; sellQuoteSlippagePct?: number; skipped?: boolean };
 }
 
 // ── NEW POOL EVENT (from ingestion layer) ──────────────────

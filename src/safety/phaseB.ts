@@ -8,13 +8,18 @@
  *      for 4xx responses (resolves indexing-lag ambiguity)
  *   3. checkDeployerBlacklist() — stub-pass in v2 baseline
  *
- * Each check is wrapped with a per-check budget. honeypot enforces its own
- * via Promise.race internally; tokenSafetyChecker is wrapped here via
- * withTimeout; deployerBlacklist is sync-instant (no wrapping needed).
+ * What the budget bounds: tokenSafetyChecker is wrapped here via withTimeout, so
+ * the budget caps it. The honeypot gets the same number only as the budget of each
+ * single HTTP request; its deferred re-probe adds a fixed 5 s wait, so a token whose
+ * first quote is a 4xx takes about 5 s and the honeypot's worst case is about
+ * 2 x budget + 5 s. deployerBlacklist is sync-instant (no wrapping needed).
  *
- * Phase B awaits Promise.all and trusts each check to honor its budget.
- * No global Promise.race needed. Cleaner code, full trace fidelity even
- * when individual checks time out.
+ * Phase B awaits Promise.all. Full trace fidelity even when individual checks time
+ * out, with one exception: once token safety has rejected the token (any of its four
+ * checks fails, or it times out), the honeypot is aborted instead of waited for. The
+ * verdict ranking puts those four checks ahead of the honeypot, so its result could
+ * not change the outcome; its trace entry is marked `skipped`. A passing token is
+ * never aborted and always waits for the full honeypot result.
  *
  * failedCheck resolution: declared order. When multiple checks fail
  * simultaneously, the first in this order wins. A tokenSafetyChecker
@@ -80,42 +85,19 @@ function isTimeout(value: unknown): value is TimeoutSentinel {
   return value === TIMEOUT_SENTINEL;
 }
 
-export async function runPhaseB(
-  event: PumpSwapGraduationEvent,
-  tokenSafetyChecker: TokenSafetyChecker,
-  budgetMs: number,
-  antifragile?: AntifragileEngine,
-): Promise<PhaseBResult> {
-  const start = performance.now();
-
-  // Kick off all three checks in parallel.
-  const tokenSafetyP = withTimeout(
-    tokenSafetyChecker.check(event.tokenCA),
-    budgetMs,
-  );
-  const honeypotP = checkHoneypotWithDeferredProbe(
-    event.tokenCA,
-    HONEYPOT_TEST_AMOUNT_LAMPORTS,
-    budgetMs,
-    antifragile,
-  );
-  const deployerP = checkDeployerBlacklist(event.deployer);
-
-  const [tokenSafetyResult, honeypotResult, deployerResult]: [
-    TokenSafetyResult | TimeoutSentinel,
-    HoneypotResult,
-    DeployerBlacklistResult,
-  ] = await Promise.all([tokenSafetyP, honeypotP, deployerP]);
-
-  // Map tokenSafety to four atomic trace fields. On timeout, all four fail.
-  const tokenSafetyTimedOut = isTimeout(tokenSafetyResult);
-  const ts: TokenSafetyResult | null = tokenSafetyTimedOut ? null : tokenSafetyResult;
-
-  const trace: PhaseBTrace = {
+/**
+ * The four atomic trace fields that come from tokenSafetyChecker. Single source for both the
+ * trace and the early-abort decision below, so the two cannot disagree. On timeout all four fail.
+ */
+function tokenSafetyTrace(
+  ts: TokenSafetyResult | null,
+  timedOut: boolean,
+): Pick<PhaseBTrace, 'lpLock' | 'mintAuthority' | 'freezeAuthority' | 'holderConcentration'> {
+  return {
     lpLock: {
       passed: ts?.lpLocked ?? false,
       locked: ts?.lpLocked ?? false,
-      unavailable: tokenSafetyTimedOut,
+      unavailable: timedOut,
     },
     mintAuthority: {
       passed: ts?.mintAuthRevoked ?? false,
@@ -131,10 +113,78 @@ export async function runPhaseB(
       unavailable: ts?.topHolderCheckUnavailable ?? false,
       error: ts?.topHolderCheckError,
     },
+  };
+}
+
+/**
+ * True when token safety alone already rejects the token (any of its four checks fails, or it
+ * timed out). failedCheck resolution ranks these ahead of the honeypot, so once this is true the
+ * honeypot result cannot change the verdict or its attribution.
+ */
+function tokenSafetyRejected(value: TokenSafetyResult | TimeoutSentinel): boolean {
+  const timedOut = isTimeout(value);
+  const t = tokenSafetyTrace(timedOut ? null : value, timedOut);
+  return !(
+    t.lpLock.passed &&
+    t.mintAuthority.passed &&
+    t.freezeAuthority.passed &&
+    t.holderConcentration.passed
+  );
+}
+
+export async function runPhaseB(
+  event: PumpSwapGraduationEvent,
+  tokenSafetyChecker: TokenSafetyChecker,
+  budgetMs: number,
+  antifragile?: AntifragileEngine,
+): Promise<PhaseBResult> {
+  const start = performance.now();
+
+  // Aborted only to stop waiting for the honeypot once token safety has rejected the token. It is
+  // never aborted on a pass: a passing token still needs the full honeypot result.
+  const honeypotAbort = new AbortController();
+
+  // Kick off all three checks in parallel.
+  const tokenSafetyP = withTimeout(
+    tokenSafetyChecker.check(event.tokenCA),
+    budgetMs,
+  ).then(
+    (value) => {
+      if (tokenSafetyRejected(value)) honeypotAbort.abort();
+      return value;
+    },
+    (err) => {
+      honeypotAbort.abort();
+      throw err;
+    },
+  );
+  const honeypotP = checkHoneypotWithDeferredProbe(
+    event.tokenCA,
+    HONEYPOT_TEST_AMOUNT_LAMPORTS,
+    budgetMs,
+    antifragile,
+    undefined,
+    honeypotAbort.signal,
+  );
+  const deployerP = checkDeployerBlacklist(event.deployer);
+
+  const [tokenSafetyResult, honeypotResult, deployerResult]: [
+    TokenSafetyResult | TimeoutSentinel,
+    HoneypotResult,
+    DeployerBlacklistResult,
+  ] = await Promise.all([tokenSafetyP, honeypotP, deployerP]);
+
+  // Map tokenSafety to four atomic trace fields. On timeout, all four fail.
+  const tokenSafetyTimedOut = isTimeout(tokenSafetyResult);
+  const ts: TokenSafetyResult | null = tokenSafetyTimedOut ? null : tokenSafetyResult;
+
+  const trace: PhaseBTrace = {
+    ...tokenSafetyTrace(ts, tokenSafetyTimedOut),
     honeypot: {
       passed: honeypotResult.passed,
       classification: honeypotResult.classification,
       sellQuoteSlippagePct: honeypotResult.sellQuoteSlippagePct,
+      ...(honeypotResult.skipped ? { skipped: true } : {}),
     },
     deployerBlacklist: {
       passed: deployerResult.passed,
