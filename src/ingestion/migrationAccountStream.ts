@@ -178,7 +178,7 @@ export class MigrationAccountStream {
     let tx: VersionedTransactionResponse | null = null;
     try {
       tx = await this.activeConnection.getTransaction(logs.signature, {
-        maxSupportedTransactionVersion: 0,
+        maxSupportedTransactionVersion: 1,
         commitment: 'confirmed',
       });
     } catch (err) {

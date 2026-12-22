@@ -1,7 +1,7 @@
 /**
  * The library decodes version 1 transaction replies (9 recorded from mainnet), and its version is pinned.
- * This covers the library only: a reader gets a version 1 transaction from the RPC only if it asks for
- * version 1, and the engine's readers ask for version 0. No network.
+ * This covers the library only; the engine's own reads are covered in versionedReads.test.ts.
+ * No network.
  */
 import fs from 'fs';
 import path from 'path';

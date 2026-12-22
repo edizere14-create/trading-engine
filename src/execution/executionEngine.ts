@@ -985,13 +985,13 @@ export class ExecutionEngine {
     while (Date.now() - startedAt < this.txFetchTimeoutMs) {
       const primary = await this.connection.getParsedTransaction(signature, {
         commitment: 'confirmed',
-        maxSupportedTransactionVersion: 0,
+        maxSupportedTransactionVersion: 1,
       });
       if (primary?.meta) return primary;
 
       const backup = await this.backupConnection.getParsedTransaction(signature, {
         commitment: 'confirmed',
-        maxSupportedTransactionVersion: 0,
+        maxSupportedTransactionVersion: 1,
       });
       if (backup?.meta) return backup;
 

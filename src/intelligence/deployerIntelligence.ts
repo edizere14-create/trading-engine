@@ -390,7 +390,7 @@ export class DeployerIntelligence {
     for (const sig of earlyTxs.slice(0, 3)) { // Only check first 3 to save RPC calls
       try {
         const tx = await this.connection.getParsedTransaction(sig.signature, {
-          maxSupportedTransactionVersion: 0,
+          maxSupportedTransactionVersion: 1,
         });
 
         if (!tx?.transaction?.message?.accountKeys) continue;

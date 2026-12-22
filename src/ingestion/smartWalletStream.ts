@@ -1027,7 +1027,7 @@ export class SmartWalletStream {
     outcome: ParseOutcome
   ): Promise<SwapEvent | null> {
     const tx = await this.activeConnection.getParsedTransaction(signature, {
-      maxSupportedTransactionVersion: 0,
+      maxSupportedTransactionVersion: 1,
       commitment: 'confirmed',
     });
 
