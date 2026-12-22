@@ -4,13 +4,14 @@ import { PumpSwapGraduationEvent } from '../core/types';
 import { logger } from '../core/logger';
 import { acquireSlotWatch, isConnectionLive } from './wsLiveness';
 import { isWsOpen, enableWsReconnect, disableWsReconnect, getConnectionEndpoint, removeLogsListenerBounded, resetWsReconnectCount, supportsLogsSubscribe } from './wsControl';
+import { readMigration, summarizeLogs, MigrationReading } from './pumpMigration';
+import { SeenMints } from './seenMints';
+
+export { WRAPPED_SOL } from './pumpMigration';
 
 const MIGRATION_ACCOUNT = new PublicKey('39azUYFWPz3VHgKCf3VChUwbpURdCHRxjWVowf5jUJjg');
-const PUMPSWAP_PROGRAM  = new PublicKey('pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA');
-const MIGRATE_LOG       = 'Program log: Instruction: Migrate';
-
 const SIG_DEDUP_TTL_MS   = 5_000;
-const TOKEN_DEDUP_TTL_MS = 60_000;
+const STATS_INTERVAL_MS  = 60 * 60_000;
 
 const HEALTH_CHECK_INTERVAL_MS  = 30_000;
 const RECONNECT_BASE_DELAY_MS   = 2_000;
@@ -24,6 +25,32 @@ const LIVENESS_FAILS_BEFORE_FAILOVER   = 3;      // consecutive failed probes (~
 const PRIMARY_PROBES_BEFORE_FAILBACK   = 6;      // consecutive healthy primary probes (~60s) before swapping back
 const MIN_BACKUP_DWELL_MS              = 90_000; // stay on backup at least this long before failing back (anti-flap)
 
+/** What happened to the transactions seen in the current hour. */
+const newCounts = () => ({
+  logs: 0,
+  failedTx: 0,
+  filtered: 0,               // no migrate line from the pump program
+  otherMigrateLine: 0,       // of those: a pump line that only starts like one
+  poolWithoutMigrateLine: 0, // of those: PumpSwap logged a new pool
+  fetches: 0,
+  fetchError: 0,
+  fetchNull: 0,
+  noPoolCreation: 0,         // a migrate line but no create_pool: a repeat call
+  creatorRefused: 0,         // create_pool by someone other than pump's pool-authority; expected 0
+  otherQuote: 0,
+  noVaultBalance: 0,
+  alreadySeen: 0,
+  storeFailed: 0,
+  emitted: 0,
+});
+
+export interface MigrationStreamOptions {
+  /** Where reported mints are kept across restarts. Without it they are kept in memory only. */
+  seenMintsFile?: string;
+  /** Sends an operator alert. Every alert is also logged at error level. */
+  alert?: (message: string) => void;
+}
+
 export class MigrationAccountStream {
   private primaryConnection: Connection;
   private backupConnection: Connection | null;
@@ -33,7 +60,12 @@ export class MigrationAccountStream {
   private subscriptionConnection: Connection | null = null;
 
   private signatureSeen = new Map<string, number>(); // sig → expiry timestamp
-  private tokenSeen     = new Map<string, number>(); // tokenCA → expiry timestamp
+  private readonly seenMints: SeenMints;
+  private readonly alert?: (message: string) => void;
+  private counts = newCounts();
+  private countsSinceMs = Date.now();
+  private alertedThisWindow = new Set<string>();
+  private statsInterval: ReturnType<typeof setInterval> | null = null;
 
   private healthInterval: ReturnType<typeof setInterval> | null = null;
   private livenessInterval: ReturnType<typeof setInterval> | null = null;
@@ -56,10 +88,12 @@ export class MigrationAccountStream {
   private failoverCount   = 0;
   private failbackCount   = 0;
 
-  constructor(connection: Connection, backupConnection?: Connection) {
+  constructor(connection: Connection, backupConnection?: Connection, options: MigrationStreamOptions = {}) {
     this.primaryConnection = connection;
     this.backupConnection  = backupConnection ?? null;
     this.activeConnection  = connection;
+    this.seenMints = new SeenMints(options.seenMintsFile ?? null);
+    this.alert = options.alert;
   }
 
   async start(): Promise<void> {
@@ -84,6 +118,7 @@ export class MigrationAccountStream {
     await this.subscribe();
     this.startHealthCheck();
     this.startLivenessWatchdog();
+    this.startStatsLog();
   }
 
   async stop(): Promise<void> {
@@ -95,6 +130,10 @@ export class MigrationAccountStream {
     if (this.livenessInterval) {
       clearInterval(this.livenessInterval);
       this.livenessInterval = null;
+    }
+    if (this.statsInterval) {
+      clearInterval(this.statsInterval);
+      this.statsInterval = null;
     }
     this.releaseWatch?.();
     this.releaseWatch = null;
@@ -112,16 +151,6 @@ export class MigrationAccountStream {
     }
     if (this.signatureSeen.has(sig)) return true;
     this.signatureSeen.set(sig, now + SIG_DEDUP_TTL_MS);
-    return false;
-  }
-
-  private isDuplicateToken(tokenCA: string): boolean {
-    const now = Date.now();
-    for (const [k, exp] of this.tokenSeen) {
-      if (now > exp) this.tokenSeen.delete(k);
-    }
-    if (this.tokenSeen.has(tokenCA)) return true;
-    this.tokenSeen.set(tokenCA, now + TOKEN_DEDUP_TTL_MS);
     return false;
   }
 
@@ -171,17 +200,31 @@ export class MigrationAccountStream {
   // ── LOG HANDLER ────────────────────────────────────────────────────────────
 
   private async handleLogs(logs: Logs, ctx: Context): Promise<void> {
+    this.counts.logs++;
     if (this.isDuplicateSignature(logs.signature)) return;
-    if (logs.err) return;
-    if (!logs.logs.some((l) => l === MIGRATE_LOG)) return;
+    if (logs.err) {
+      this.counts.failedTx++;
+      return;
+    }
+
+    // Cheap pre-filter on the log text, so that only likely migrations are read
+    const summary = summarizeLogs(logs.logs);
+    if (!summary.migrate) {
+      this.counts.filtered++;
+      if (summary.otherMigrate) this.counts.otherMigrateLine++;
+      if (summary.createPool) this.counts.poolWithoutMigrateLine++;
+      return;
+    }
 
     let tx: VersionedTransactionResponse | null = null;
+    this.counts.fetches++;
     try {
       tx = await this.activeConnection.getTransaction(logs.signature, {
         maxSupportedTransactionVersion: 1,
         commitment: 'confirmed',
       });
     } catch (err) {
+      this.counts.fetchError++;
       logger.warn('MigrationAccountStream getTransaction failed', {
         sig: logs.signature,
         err: err instanceof Error ? err.message : String(err),
@@ -189,21 +232,83 @@ export class MigrationAccountStream {
       return;
     }
 
-    if (!tx) return;
+    if (!tx) {
+      this.counts.fetchNull++;
+      return;
+    }
 
-    const parsed = parsePoolCreation(tx, logs.signature, ctx.slot);
-    if (!parsed) return;
+    const reading = readMigration(tx);
+    this.countReading(reading, logs.signature);
 
-    if (this.isDuplicateToken(parsed.tokenCA)) return;
+    for (const event of graduationEvents(tx, reading, logs.signature, ctx.slot)) {
+      const claim = this.seenMints.claim(event.tokenCA);
+      if (claim === 'seen') {
+        this.counts.alreadySeen++;
+        continue;
+      }
+      if (claim === 'failed') {
+        this.counts.storeFailed++;
+        this.raise('store',
+          'MigrationAccountStream: cannot record a reported mint, so the graduation was not reported\n' +
+          `Signature: ${logs.signature}\nMint: ${event.tokenCA}`);
+        continue;
+      }
 
-    bus.emit('pool:graduated', parsed);
-    logger.info('PumpSwap graduation detected', {
-      tokenCA:            parsed.tokenCA,
-      poolAddress:        parsed.poolAddress,
-      deployer:           parsed.deployer,
-      initialLiquiditySOL: parsed.initialLiquiditySOL,
-      slot:               parsed.slot,
-    });
+      this.counts.emitted++;
+      bus.emit('pool:graduated', event);
+      logger.info('PumpSwap graduation detected', {
+        tokenCA:            event.tokenCA,
+        poolAddress:        event.poolAddress,
+        deployer:           event.deployer,
+        initialLiquiditySOL: event.initialLiquiditySOL,
+        slot:               event.slot,
+      });
+    }
+  }
+
+  private countReading(reading: MigrationReading, signature: string): void {
+    if (!reading.migrateLine) {
+      this.counts.filtered++;
+      return;
+    }
+    if (reading.createPools === 0) this.counts.noPoolCreation++;
+    this.counts.otherQuote += reading.otherQuote;
+    this.counts.noVaultBalance += reading.noVaultBalance;
+
+    if (reading.refused.length === 0) return;
+    this.counts.creatorRefused++;
+    const { tokenCA, creator, expected } = reading.refused[0];
+    this.raise('creator',
+      'MigrationAccountStream: a migrate transaction created a pool whose creator is not pump\'s pool-authority. ' +
+      'Not reported.\n' +
+      `Signature: ${signature}\nMint: ${tokenCA}\nCreator: ${creator}\nExpected: ${expected}\n` +
+      'Anyone can build such a transaction. If graduations have also stopped, pump may have changed the address.');
+  }
+
+  /** One alert of each kind per hour; the counters hold the totals. */
+  private raise(kind: string, message: string): void {
+    if (this.alertedThisWindow.has(kind)) return;
+    this.alertedThisWindow.add(kind);
+    logger.error(message);
+    this.alert?.(message);
+  }
+
+  private startStatsLog(): void {
+    if (this.statsInterval) clearInterval(this.statsInterval);
+    this.statsInterval = setInterval(() => this.logWindowStats(), STATS_INTERVAL_MS);
+    this.statsInterval.unref?.();
+  }
+
+  /** Log the current hour's counters, then start a new hour. */
+  private logWindowStats(): void {
+    const line = '[MigrationStream] Hourly graduation stats';
+    const data = { windowMinutes: Math.round((Date.now() - this.countsSinceMs) / 60_000), ...this.counts };
+    if (this.counts.creatorRefused > 0 || this.counts.storeFailed > 0) logger.error(line, data);
+    else logger.info(line, data);
+
+    this.counts = newCounts();
+    this.countsSinceMs = Date.now();
+    this.alertedThisWindow.clear();
   }
 
   // ── HEALTH CHECK & RECONNECT ───────────────────────────────────────────────
@@ -460,6 +565,7 @@ export class MigrationAccountStream {
     wsHeartbeatFail: number;
     sigDedupSize: number;
     tokenDedupSize: number;
+    graduations: ReturnType<typeof newCounts>;
   } {
     return {
       reconnectAttempts: this.reconnectAttempts,
@@ -470,7 +576,8 @@ export class MigrationAccountStream {
       wsHeartbeatOk:     this.wsHeartbeatOk,
       wsHeartbeatFail:   this.wsHeartbeatFail,
       sigDedupSize:      this.signatureSeen.size,
-      tokenDedupSize:    this.tokenSeen.size,
+      tokenDedupSize:    this.seenMints.size,
+      graduations:       { ...this.counts },
     };
   }
 
@@ -503,112 +610,35 @@ export class MigrationAccountStream {
 
 // ── PARSE HELPER ────────────────────────────────────────────────────────────
 
-export const WRAPPED_SOL = 'So11111111111111111111111111111111111111112';
-const USDC_MINT           = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
-
 /**
- * Parse a PumpSwap graduation (migration) transaction.
+ * The events for the pools a transaction shows pump creating (see pumpMigration.ts for the rule).
  *
- * Key design decisions (informed by round-1 findings + real-tx analysis of
- * 31V8YGSQUtjGTFvd4C6axU4AU7ujPAZGZQUr95nxkWo2XPvqvPJAqgEeT1K42ERYM4NVERhUUio9QYo5AjpiqmVF):
- *
- * tokenCA: the unique non-SOL mint in postTokenBalances. Zero or >1 → null.
- *
- * poolAddress: find the owner that holds BOTH a token vault (mint === tokenCA)
- *   AND a wSOL vault (mint === WRAPPED_SOL), excluding the fee-payer (who also
- *   holds both as the migration relayer). If multiple candidates remain, use
- *   the largest wSOL balance as tiebreaker and warn.
- *
- * initialLiquiditySOL: wSOL uiTokenAmount.uiAmount for the pool owner's vault.
- *   Round 1 used fee-payer SOL delta which is ~0 for Pump.fun migrations (the
- *   bonding curve funds the pool, not the fee-payer). postTokenBalances is canonical.
- *
- * deployer: accountKeys[0], the fee-payer / migration relayer. NOT the original
- *   token creator on Pump.fun. Field kept as `deployer` to match PumpSwapGraduationEvent.
+ * deployer: accountKeys[0], the fee payer. NOT the token's creator. Field kept as `deployer` to match
+ * PumpSwapGraduationEvent.
  */
+function graduationEvents(
+  tx: VersionedTransactionResponse,
+  reading: MigrationReading,
+  signature: string,
+  slot: number
+): PumpSwapGraduationEvent[] {
+  const feePayer = reading.pools.length > 0 ? tx.transaction.message.staticAccountKeys[0]?.toBase58() : undefined;
+  return reading.pools.map((pool) => ({
+    signature,
+    slot,
+    tokenCA: pool.tokenCA,
+    poolAddress: pool.poolAddress,
+    deployer: feePayer ?? 'unknown',
+    initialLiquiditySOL: pool.liquiditySOL,
+    detectedAt: Date.now(),
+  }));
+}
+
+/** The first graduation in a transaction, or null. */
 export function parsePoolCreation(
   tx: VersionedTransactionResponse,
   signature: string,
   slot: number
 ): PumpSwapGraduationEvent | null {
-  if (!tx.meta || !tx.transaction) return null;
-
-  // ── Static account keys (works for both legacy and versioned messages) ──
-  const msg = tx.transaction.message;
-  const accountKeys: { toBase58(): string }[] =
-    'staticAccountKeys' in msg
-      ? (msg as { staticAccountKeys: { toBase58(): string }[] }).staticAccountKeys
-      : (msg as unknown as { accountKeys: { toBase58(): string }[] }).accountKeys;
-
-  const postBalances = tx.meta.postTokenBalances ?? [];
-  const feePayerAddress = accountKeys[0]?.toBase58() ?? '';
-
-  // ── tokenCA: exactly one unique non-SOL/non-USDC mint ────────────────────
-  const uniqueNonSolMints = [
-    ...new Set(
-      postBalances
-        .map((b) => b.mint)
-        .filter((m) => m !== WRAPPED_SOL && m !== USDC_MINT)
-    ),
-  ];
-
-  if (uniqueNonSolMints.length === 0) {
-    logger.warn('parsePoolCreation: no non-SOL mint in postTokenBalances', { signature });
-    return null;
-  }
-  if (uniqueNonSolMints.length > 1) {
-    logger.warn('parsePoolCreation: multiple non-SOL mints — ambiguous, skipping', {
-      signature,
-      mints: uniqueNonSolMints,
-    });
-    return null;
-  }
-  const tokenCA = uniqueNonSolMints[0];
-
-  // ── Pool identification ───────────────────────────────────────────────────
-  // The pool owns both a token vault and a wSOL vault.
-  // The fee-payer (migration relayer) also holds both — exclude them.
-  const tokenVaultOwners = new Set(
-    postBalances
-      .filter((b) => b.mint === tokenCA && b.owner)
-      .map((b) => b.owner as string)
-  );
-
-  const wsolByOwner = new Map<string, number>();
-  for (const b of postBalances) {
-    if (b.mint === WRAPPED_SOL && b.owner) {
-      wsolByOwner.set(b.owner, b.uiTokenAmount.uiAmount ?? 0);
-    }
-  }
-
-  const poolCandidates = [...tokenVaultOwners].filter(
-    (owner) => wsolByOwner.has(owner) && owner !== feePayerAddress
-  );
-
-  if (poolCandidates.length === 0) {
-    logger.warn('parsePoolCreation: no pool candidate — no non-fee-payer owner with both vaults', { signature });
-    return null;
-  }
-  if (poolCandidates.length > 1) {
-    logger.warn('parsePoolCreation: multiple pool candidates — using largest wSOL balance as tiebreaker', {
-      signature,
-      candidates: poolCandidates,
-    });
-  }
-
-  // Tiebreaker: largest wSOL balance
-  const poolAddress = poolCandidates.reduce((best, c) =>
-    (wsolByOwner.get(c) ?? 0) > (wsolByOwner.get(best) ?? 0) ? c : best
-  );
-  const initialLiquiditySOL = wsolByOwner.get(poolAddress) ?? 0;
-
-  return {
-    signature,
-    slot,
-    tokenCA,
-    poolAddress,
-    deployer: feePayerAddress || 'unknown',
-    initialLiquiditySOL,
-    detectedAt: Date.now(),
-  };
+  return graduationEvents(tx, readMigration(tx), signature, slot)[0] ?? null;
 }

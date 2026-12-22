@@ -1,11 +1,13 @@
 /**
  * Integration-style tests for MigrationAccountStream.
  *
- * Mocks connection.onLogs + connection.getTransaction to inject synthetic
- * events and verifies bus emission behaviour.
+ * Mocks connection.onLogs + connection.getTransaction to deliver a recorded transaction and verifies
+ * bus emission behaviour. The rule for what counts as a graduation is covered in graduationRule.test.ts.
  */
 
 import { EventEmitter } from 'events';
+import fs from 'fs';
+import path from 'path';
 import { Connection, Logs, Context, VersionedTransactionResponse } from '@solana/web3.js';
 import { MigrationAccountStream } from '../src/ingestion/migrationAccountStream';
 import { bus } from '../src/core/eventBus';
@@ -13,59 +15,29 @@ import { PumpSwapGraduationEvent } from '../src/core/types';
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
 
-const MIGRATE_LOG = 'Program log: Instruction: Migrate';
+const MIGRATE_LOG = 'Program log: Instruction: MigrateV2';
+const PUMP        = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P';
 
-const TOKEN_CA    = '6Aixvhgirbn8rHmAtFnwHNBqgxtenKDz8ycvHeQepump';
-const POOL_ADDR   = '7ugTEN5mq5kGURByfXrK1AqTAJ76wQMauggskosVzEoK';
-const FEE_PAYER   = 'niggerd597QYedtvjQDVHZTCCGyJrwHNm2i49dkm5zS';
-const WRAPPED_SOL = 'So11111111111111111111111111111111111111112';
+const RECORDING = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'chain', 'pool-migratev2-v0.json'), 'utf8'));
+const TOKEN_CA  = 'J1QNV21qzdFL3xrpfH35caMtW51RTK6crWZHvUGFpump';
+const POOL_ADDR = '5CF3QPX5ck1am9rM4g6RuPmYSu4eQa3HGGzMPHbivns8';
+const FEE_PAYER = RECORDING.result.transaction.message.accountKeys[0];
 
-function makeMockTx(
-  overrides?: Partial<{
-    postTokenBalances: NonNullable<VersionedTransactionResponse['meta']>['postTokenBalances'];
-    accountKey0: string;
-  }>
-): VersionedTransactionResponse {
-  const accountKey0 = overrides?.accountKey0 ?? FEE_PAYER;
-  const postTokenBalances = overrides?.postTokenBalances ?? [
-    // fee-payer's token vault
-    { accountIndex: 5, mint: TOKEN_CA, owner: FEE_PAYER,   uiTokenAmount: { uiAmount: 35_000_000, amount: '', decimals: 6 } },
-    // fee-payer's wSOL vault
-    { accountIndex: 28, mint: WRAPPED_SOL, owner: FEE_PAYER, uiTokenAmount: { uiAmount: 23.8, amount: '', decimals: 9 } },
-    // pool's token vault
-    { accountIndex: 10, mint: TOKEN_CA,    owner: POOL_ADDR, uiTokenAmount: { uiAmount: 177_000_000, amount: '', decimals: 6 } },
-    // pool's wSOL vault
-    { accountIndex: 11, mint: WRAPPED_SOL, owner: POOL_ADDR, uiTokenAmount: { uiAmount: 98.956567797, amount: '', decimals: 9 } },
-  ];
-
-  return {
-    slot: 416647963,
-    blockTime: 1700000000,
-    version: 0,
-    transaction: {
-      message: {
-        staticAccountKeys: [{ toBase58: () => accountKey0 }],
-      } as unknown,
-    } as unknown,
-    meta: {
-      err: null,
-      fee: 5000,
-      preBalances: [25_419_559_543, 0],
-      postBalances: [25_135_515_263, 0],
-      preTokenBalances: [],
-      postTokenBalances,
-      innerInstructions: [],
-      logMessages: [MIGRATE_LOG],
-      rewards: [],
-    } as unknown,
-  } as unknown as VersionedTransactionResponse;
-}
+/** The recording as web3.js decodes it. */
+let recorded: VersionedTransactionResponse;
+beforeAll(async () => {
+  const connection = new Connection('http://127.0.0.1:1', {
+    fetch: (async (_url: unknown, init: { body: string }) =>
+      new Response(JSON.stringify({ ...RECORDING, id: JSON.parse(init.body).id }), { status: 200 })) as never,
+  });
+  recorded = (await connection.getTransaction('recorded', { maxSupportedTransactionVersion: 1 }))!;
+});
 
 function makeLogs(sig: string, withMigrateLog = true, hasErr = false): Logs {
   return {
     signature: sig,
     err: hasErr ? new Error('tx failed') : null,
-    logs: withMigrateLog ? [MIGRATE_LOG] : ['Program log: Instruction: SomethingElse'],
+    logs: [`Program ${PUMP} invoke [1]`, withMigrateLog ? MIGRATE_LOG : 'Program log: Instruction: SomethingElse'],
   };
 }
 
@@ -75,7 +47,7 @@ const MOCK_CTX: Context = { slot: 416647963 };
 
 type LogsCallback = (logs: Logs, ctx: Context) => void;
 
-function makeConnection(txToReturn: VersionedTransactionResponse | null = makeMockTx()): {
+function makeConnection(txToReturn: VersionedTransactionResponse | null = recorded): {
   conn: Connection;
   triggerLogs: (logs: Logs) => void;
 } {
@@ -140,7 +112,7 @@ describe('MigrationAccountStream', () => {
     expect(received[0].tokenCA).toBe(TOKEN_CA);
     expect(received[0].poolAddress).toBe(POOL_ADDR);
     expect(received[0].deployer).toBe(FEE_PAYER);
-    expect(received[0].initialLiquiditySOL).toBeCloseTo(98.956567797, 4);
+    expect(received[0].initialLiquiditySOL).toBeCloseTo(67.405854762, 9);
     expect(received[0].slot).toBe(416647963);
     expect(typeof received[0].detectedAt).toBe('number');
   });
@@ -161,7 +133,7 @@ describe('MigrationAccountStream', () => {
     expect(received).toHaveLength(1);
   });
 
-  it('does NOT emit for the same tokenCA within 60s TTL at different signatures', async () => {
+  it('does NOT emit the same tokenCA again at a different signature', async () => {
     const { conn, triggerLogs } = makeConnection();
     stream = new MigrationAccountStream(conn);
     await stream.start();
@@ -178,7 +150,7 @@ describe('MigrationAccountStream', () => {
     expect(received[0].signature).toBe('sig-first');
   });
 
-  it('does NOT emit when log does not contain Instruction: Migrate', async () => {
+  it('does NOT emit when log does not contain a migrate instruction', async () => {
     const { conn, triggerLogs } = makeConnection();
     stream = new MigrationAccountStream(conn);
     await stream.start();
@@ -220,13 +192,11 @@ describe('MigrationAccountStream', () => {
     expect(received).toHaveLength(0);
   });
 
-  it('does NOT emit when parsePoolCreation returns null (no wSOL in postTokenBalances)', async () => {
-    // Tx with only token balances — no wSOL vault for the pool
-    const badTx = makeMockTx({
-      postTokenBalances: [
-        { accountIndex: 10, mint: TOKEN_CA, owner: POOL_ADDR, uiTokenAmount: { uiAmount: 177_000_000, amount: '', decimals: 6 } },
-      ],
-    });
+  it('does NOT emit when the transaction shows no SOL balance for the pool vault', async () => {
+    const badTx = {
+      ...recorded,
+      meta: { ...recorded.meta!, postTokenBalances: [] },
+    } as VersionedTransactionResponse;
 
     const { conn, triggerLogs } = makeConnection(badTx);
     stream = new MigrationAccountStream(conn);

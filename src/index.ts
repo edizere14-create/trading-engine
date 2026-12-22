@@ -33,6 +33,7 @@ import { JournalEntry } from './journal/journalTypes';
 import { TradeRecord, ExitMode, TokenSafetyResult, EdgeName, DeployerTier } from './core/types';
 import { DataSync } from './core/dataSync';
 import * as fs from 'fs';
+import * as path from 'path';
 
 // ── Trade infrastructure ──────────────────────────────────
 import { PositionManager } from './position/positionManager';
@@ -2117,7 +2118,10 @@ async function boot(): Promise<void> {
   walletStream = new SmartWalletStream(cfg.connection, walletRegistry, cfg.backupConnection);
   await walletStream.start();
   await new Promise((r) => setTimeout(r, 2_000)); // 2s gap before migration stream
-  migrationStream = new MigrationAccountStream(cfg.connection, cfg.backupConnection);
+  migrationStream = new MigrationAccountStream(cfg.connection, cfg.backupConnection, {
+    seenMintsFile: path.join(cfg.DATA_DIR, 'graduated_mints.txt'),
+    alert: (message) => void telegram.send(message),
+  });
   await migrationStream.start();
   graduationHandler!.start();   // ← add
 

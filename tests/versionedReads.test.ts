@@ -100,7 +100,7 @@ describe('1. migration stream: getTransaction', () => {
     return { f, asked, events };
   }
 
-  it.each(['v0-01', ...V1])('%s: reports the pool the transaction created', async (name) => {
+  it.each(ALL)('%s: reports the pool the transaction created', async (name) => {
     const { f, asked, events } = await run(name);
     expect(asked).toEqual([1]);
     expect(events).toHaveLength(1);
@@ -109,11 +109,6 @@ describe('1. migration stream: getTransaction', () => {
     });
   });
 
-  it('v0-02 (MigrateV2) is dropped by the log filter before any read, as before', async () => {
-    const { asked, events } = await run('v0-02');
-    expect(asked).toEqual([]);
-    expect(events).toEqual([]);
-  });
 });
 
 describe('2. wallet stream: getParsedTransaction', () => {
