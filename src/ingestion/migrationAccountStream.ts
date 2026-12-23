@@ -12,6 +12,9 @@ export { WRAPPED_SOL } from './pumpMigration';
 const MIGRATION_ACCOUNT = new PublicKey('39azUYFWPz3VHgKCf3VChUwbpURdCHRxjWVowf5jUJjg');
 const SIG_DEDUP_TTL_MS   = 5_000;
 const STATS_INTERVAL_MS  = 60 * 60_000;
+// Hours in a row without a graduation, while transactions still arrive, before an alert. The longest gap
+// between pool creations in a 14-hour sample was under 17 minutes.
+const NO_GRADUATION_ALERT_HOURS = 3;
 
 const HEALTH_CHECK_INTERVAL_MS  = 30_000;
 const RECONNECT_BASE_DELAY_MS   = 2_000;
@@ -37,6 +40,7 @@ const newCounts = () => ({
   fetchNull: 0,
   noPoolCreation: 0,         // a migrate line but no create_pool: a repeat call
   creatorRefused: 0,         // create_pool by someone other than pump's pool-authority; expected 0
+  parseError: 0,             // instructions that could not be read
   otherQuote: 0,
   noVaultBalance: 0,
   alreadySeen: 0,
@@ -65,6 +69,9 @@ export class MigrationAccountStream {
   private counts = newCounts();
   private countsSinceMs = Date.now();
   private alertedThisWindow = new Set<string>();
+  private lastRefused: (MigrationReading['refused'][number] & { signature: string }) | null = null;
+  /** Hours in a row without a graduation, and what arrived during them. */
+  private quiet = { hours: 0, filtered: 0, noPoolCreation: 0 };
   private statsInterval: ReturnType<typeof setInterval> | null = null;
 
   private healthInterval: ReturnType<typeof setInterval> | null = null;
@@ -271,18 +278,18 @@ export class MigrationAccountStream {
       this.counts.filtered++;
       return;
     }
-    if (reading.createPools === 0) this.counts.noPoolCreation++;
+    if (reading.parseError > 0) {
+      this.counts.parseError += reading.parseError;
+      logger.warn('MigrationAccountStream could not read an instruction', { sig: signature, count: reading.parseError });
+    } else if (reading.createPools === 0) {
+      this.counts.noPoolCreation++;
+    }
     this.counts.otherQuote += reading.otherQuote;
     this.counts.noVaultBalance += reading.noVaultBalance;
 
     if (reading.refused.length === 0) return;
     this.counts.creatorRefused++;
-    const { tokenCA, creator, expected } = reading.refused[0];
-    this.raise('creator',
-      'MigrationAccountStream: a migrate transaction created a pool whose creator is not pump\'s pool-authority. ' +
-      'Not reported.\n' +
-      `Signature: ${signature}\nMint: ${tokenCA}\nCreator: ${creator}\nExpected: ${expected}\n` +
-      'Anyone can build such a transaction. If graduations have also stopped, pump may have changed the address.');
+    this.lastRefused = { signature, ...reading.refused[0] };
   }
 
   /** One alert of each kind per hour; the counters hold the totals. */
@@ -299,16 +306,53 @@ export class MigrationAccountStream {
     this.statsInterval.unref?.();
   }
 
-  /** Log the current hour's counters, then start a new hour. */
+  /** Log the current hour's counters, raise what the hour as a whole shows, then start a new hour. */
   private logWindowStats(): void {
     const line = '[MigrationStream] Hourly graduation stats';
     const data = { windowMinutes: Math.round((Date.now() - this.countsSinceMs) / 60_000), ...this.counts };
-    if (this.counts.creatorRefused > 0 || this.counts.storeFailed > 0) logger.error(line, data);
+    const c = this.counts;
+    const lostAll = c.emitted === 0 && (c.poolWithoutMigrateLine > 0 || c.otherQuote > 0 || c.noVaultBalance > 0);
+    if (c.creatorRefused > 0 || c.storeFailed > 0) logger.error(line, data);
+    else if (c.parseError > 0 || lostAll) logger.warn(line, data);
     else logger.info(line, data);
+
+    this.alertOnRefusals();
+    this.alertOnNoGraduations();
 
     this.counts = newCounts();
     this.countsSinceMs = Date.now();
     this.alertedThisWindow.clear();
+  }
+
+  /**
+   * Refusals alone are not an alert: anyone can send a transaction that gets refused. Refusals in an hour
+   * that reported nothing can mean that pump has changed its pool-authority address.
+   */
+  private alertOnRefusals(): void {
+    const { creatorRefused, emitted } = this.counts;
+    if (creatorRefused === 0 || emitted > 0 || !this.lastRefused) return;
+    const { signature, tokenCA, creator, expected } = this.lastRefused;
+    this.raise('creator',
+      `MigrationAccountStream: no graduation in the last hour, and ${creatorRefused} migrate transaction(s) created a pool ` +
+      'whose creator is not pump\'s pool-authority. Pump may have changed the address.\n' +
+      `Last one:\nSignature: ${signature}\nMint: ${tokenCA}\nCreator: ${creator}\nExpected: ${expected}`);
+  }
+
+  /** A change in pump's programs would look like silence: nothing reported while transactions keep arriving. */
+  private alertOnNoGraduations(): void {
+    const { emitted, filtered, noPoolCreation } = this.counts;
+    if (emitted > 0) {
+      this.quiet = { hours: 0, filtered: 0, noPoolCreation: 0 };
+      return;
+    }
+    this.quiet.hours++;
+    this.quiet.filtered += filtered;
+    this.quiet.noPoolCreation += noPoolCreation;
+    if (this.quiet.hours < NO_GRADUATION_ALERT_HOURS || this.quiet.filtered + this.quiet.noPoolCreation === 0) return;
+    this.raise('silence',
+      `MigrationAccountStream: no graduation for ${this.quiet.hours} hours, although transactions are arriving ` +
+      `(without a migrate line: ${this.quiet.filtered}, without a pool creation: ${this.quiet.noPoolCreation}). ` +
+      'Pump may have changed its programs.');
   }
 
   // ── HEALTH CHECK & RECONNECT ───────────────────────────────────────────────

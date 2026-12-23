@@ -15,26 +15,14 @@ import WebSocket from 'ws';
 
 const ROOT = path.resolve(__dirname, '..');
 const MIGRATION_ACCOUNT = '39azUYFWPz3VHgKCf3VChUwbpURdCHRxjWVowf5jUJjg';
-const PUMP = new PublicKey('6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P');
 const MINT = 'J1QNV21qzdFL3xrpfH35caMtW51RTK6crWZHvUGFpump';
 const SECOND_MINT = 'J3U8hN3w8oKSdrat632o2ZVEcmoyPYpqFxcAnC59pump';
-const OTHER_CREATOR = new PublicKey(new Uint8Array(32).fill(7)).toBase58();
+const WATCHED_WALLET = new PublicKey(new Uint8Array(32).fill(7)).toBase58();
 
 const recording = (name = 'pool-migratev2-v0') => JSON.parse(fs.readFileSync(path.join(__dirname, `fixtures/chain/${name}.json`), 'utf8'));
 
-/** The same creation with another account in place of pump's pool-authority. */
-function withOtherCreator() {
-  const reply = recording();
-  const [authority] = PublicKey.findProgramAddressSync([Buffer.from('pool-authority'), new PublicKey(MINT).toBuffer()], PUMP);
-  const { accountKeys } = reply.result.transaction.message;
-  const at = accountKeys.indexOf(authority.toBase58());
-  expect(at).toBeGreaterThanOrEqual(0);
-  accountKeys[at] = OTHER_CREATOR;
-  return reply;
-}
-
 const transactions: Record<string, any> = {
-  created: recording(), refused: withOtherCreator(), second: recording('pool-migratev2-v1'),
+  created: recording(), second: recording('pool-migratev2-v1'), third: recording('pool-migrate-v0'),
 };
 
 const listen = (server: http.Server, port: number) => new Promise<void>((resolve, reject) => {
@@ -166,7 +154,7 @@ describe('engine startup', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-smoke-'));
     fs.mkdirSync(path.join(dir, 'disk'));
     fs.writeFileSync(path.join(dir, 'disk', 'wallets.json'), JSON.stringify([
-      { address: OTHER_CREATOR, pnl30d: 0, tier: 'B', tradeCount: 10, lastActive: '2026-01-01T00:00:00.000Z' },
+      { address: WATCHED_WALLET, pnl30d: 0, tier: 'B', tradeCount: 10, lastActive: '2026-01-01T00:00:00.000Z' },
     ]));
     rpc = await fakeRpc();
   });
@@ -195,8 +183,6 @@ describe('engine startup', () => {
     await engine!.until('graduation', () => detected(MINT));
     expect(record()).toBe(`${MINT}\n`);
 
-    rpc.notify('refused');
-    await engine!.until('alert', () => /SMOKE_TELEGRAM .*not pump's pool-authority/.test(engine!.output()));
     await engine!.stop();
 
     rpc.forget();
@@ -207,5 +193,12 @@ describe('engine startup', () => {
     await new Promise((r) => setTimeout(r, 1_000));
     expect(detected(MINT)).toBe(false);
     expect(record()).toBe(`${MINT}\n${SECOND_MINT}\n`);
+
+    // With a directory where the record file was, the next graduation cannot be recorded: an immediate alert.
+    const file = path.join(dir, 'disk', 'graduated_mints.txt');
+    fs.rmSync(file);
+    fs.mkdirSync(file);
+    rpc.notify('third');
+    await engine!.until('alert', () => /SMOKE_TELEGRAM .*cannot record a reported mint/.test(engine!.output()));
   }, 90_000);
 });

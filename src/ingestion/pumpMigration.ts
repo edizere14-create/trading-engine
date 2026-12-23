@@ -68,11 +68,13 @@ export interface MigrationReading {
   refused: Array<{ tokenCA: string; creator: string; expected: string }>;
   otherQuote: number;
   noVaultBalance: number;
+  /** Instructions that could not be read. Each is skipped: nothing is reported from it. */
+  parseError: number;
 }
 
 export function readMigration(tx: VersionedTransactionResponse): MigrationReading {
   const reading: MigrationReading = {
-    migrateLine: false, createPools: 0, pools: [], refused: [], otherQuote: 0, noVaultBalance: 0,
+    migrateLine: false, createPools: 0, pools: [], refused: [], otherQuote: 0, noVaultBalance: 0, parseError: 0,
   };
   const meta = tx.meta;
   if (!meta || meta.err || !tx.transaction) return reading;
@@ -88,39 +90,68 @@ export function readMigration(tx: VersionedTransactionResponse): MigrationReadin
 
   const calls = [
     ...message.compiledInstructions.map((ix) => ({
-      programIdIndex: ix.programIdIndex, accounts: ix.accountKeyIndexes, data: ix.data,
+      programIdIndex: ix.programIdIndex, accounts: ix.accountKeyIndexes, data: () => ix.data,
     })),
     ...(meta.innerInstructions ?? []).flatMap((group) => group.instructions).map((ix) => ({
-      programIdIndex: ix.programIdIndex, accounts: ix.accounts, data: bs58.decode(ix.data),
+      programIdIndex: ix.programIdIndex, accounts: ix.accounts, data: () => bs58.decode(ix.data),
     })),
   ];
 
   for (const call of calls) {
-    if (keys[call.programIdIndex] !== PUMPSWAP_PROGRAM) continue;
-    if (!CREATE_POOL.equals(Buffer.from(call.data.subarray(0, 8))) || call.accounts.length <= 10) continue;
-    reading.createPools++;
-
-    // create_pool accounts: 0 pool, 2 creator, 3 base mint, 4 quote mint, 10 pool quote vault
-    const [poolAddress, , creator, tokenCA, quote] = Array.from(call.accounts).map((i) => keys[i]);
-    const vaultIndex = call.accounts[10];
-
-    const expected = PublicKey.findProgramAddressSync(
-      [Buffer.from('pool-authority'), new PublicKey(tokenCA).toBuffer()], PUMP_PROGRAM
-    )[0].toBase58();
-    if (creator !== expected) {
-      reading.refused.push({ tokenCA, creator, expected });
-      continue;
+    try {
+      readCall(reading, call, keys, meta.postTokenBalances ?? []);
+    } catch {
+      reading.parseError++;
     }
-    if (quote !== WRAPPED_SOL) {
-      reading.otherQuote++;
-      continue;
-    }
-    const vault = (meta.postTokenBalances ?? []).find((b) => b.accountIndex === vaultIndex && b.mint === WRAPPED_SOL);
-    if (!vault) {
-      reading.noVaultBalance++;
-      continue;
-    }
-    reading.pools.push({ tokenCA, poolAddress, liquiditySOL: Number(vault.uiTokenAmount.amount) / 1e9 });
   }
   return reading;
+}
+
+interface Call {
+  programIdIndex: number;
+  accounts: ArrayLike<number>;
+  data: () => Uint8Array;
+}
+
+/** Add what one instruction says to the reading. Throws if the instruction cannot be read. */
+function readCall(
+  reading: MigrationReading,
+  call: Call,
+  keys: string[],
+  balances: NonNullable<NonNullable<VersionedTransactionResponse['meta']>['postTokenBalances']>
+): void {
+  // An index past the end of the list, for instance when the reply lacks its loaded addresses.
+  const key = (index: number): string => {
+    const found = keys[index];
+    if (found === undefined) throw new Error('account index outside the account list');
+    return found;
+  };
+
+  if (key(call.programIdIndex) !== PUMPSWAP_PROGRAM) return;
+  const data = call.data();
+  if (!CREATE_POOL.equals(Buffer.from(data.subarray(0, 8))) || call.accounts.length <= 10) return;
+  reading.createPools++;
+
+  // create_pool accounts: 0 pool, 2 creator, 3 base mint, 4 quote mint, 10 pool quote vault
+  const [poolAddress, creator, tokenCA, quote] = [0, 2, 3, 4].map((i) => key(call.accounts[i]));
+  const vaultIndex = call.accounts[10];
+  key(vaultIndex);
+
+  const expected = PublicKey.findProgramAddressSync(
+    [Buffer.from('pool-authority'), new PublicKey(tokenCA).toBuffer()], PUMP_PROGRAM
+  )[0].toBase58();
+  if (creator !== expected) {
+    reading.refused.push({ tokenCA, creator, expected });
+    return;
+  }
+  if (quote !== WRAPPED_SOL) {
+    reading.otherQuote++;
+    return;
+  }
+  const vault = balances.find((b) => b.accountIndex === vaultIndex && b.mint === WRAPPED_SOL);
+  if (!vault) {
+    reading.noVaultBalance++;
+    return;
+  }
+  reading.pools.push({ tokenCA, poolAddress, liquiditySOL: Number(vault.uiTokenAmount.amount) / 1e9 });
 }

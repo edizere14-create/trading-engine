@@ -118,7 +118,7 @@ describe('recorded pool creations', () => {
       signature: 'sig-1', slot: reply.result.slot,
     });
     expect(events[0].initialLiquiditySOL).toBeCloseTo(want.sol, 9);
-    expect(h.counts()).toMatchObject({ logs: 1, emitted: 1, fetches: 1, creatorRefused: 0 });
+    expect(h.counts()).toMatchObject({ logs: 1, emitted: 1, fetches: 1, creatorRefused: 0, parseError: 0 });
     expect(h.stream.getTelemetry().tokenDedupSize).toBe(1);
   });
 
@@ -268,7 +268,7 @@ describe('transactions that are not a graduation', () => {
 });
 
 describe('the creator check', () => {
-  it('refuses another creator, counts it and alerts with the details', async () => {
+  it('refuses another creator, counts it, and alerts with the details when an hour ends with no graduation', async () => {
     const alert = jest.fn();
     const h = harness({ alert });
     await h.deliver(withOtherCreator('pool-migratev2-v0'));
@@ -277,9 +277,22 @@ describe('the creator check', () => {
       [Buffer.from('pool-authority'), new PublicKey(mint).toBuffer()], new PublicKey(PUMP))[0].toBase58();
     expect(events).toEqual([]);
     expect(h.counts()).toMatchObject({ creatorRefused: 1, emitted: 0, noPoolCreation: 0 });
+    expect(alert).not.toHaveBeenCalled();
+
+    h.stream.logWindowStats();
     expect(alert).toHaveBeenCalledTimes(1);
     for (const part of ['sig-1', mint, STRANGER, authority]) expect(alert.mock.calls[0][0]).toContain(part);
-    expect(logger.error).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not alert for a refusal in an hour that also reported a graduation', async () => {
+    const alert = jest.fn();
+    const h = harness({ alert });
+    await h.deliver(withOtherCreator('pool-migratev2-v0'));
+    await h.deliver(recording('pool-migratev2-legacy'));
+    h.stream.logWindowStats();
+    expect(events).toHaveLength(1);
+    expect(alert).not.toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalledWith('[MigrationStream] Hourly graduation stats', expect.objectContaining({ creatorRefused: 1 }));
   });
 
   it('without the pump line nothing is read, so nothing is counted against the creator', async () => {
@@ -289,6 +302,7 @@ describe('the creator check', () => {
     await h.deliver(reply, { logs: reply.result.meta.logMessages.filter((l: string) => l !== V2) });
     expect(events).toEqual([]);
     expect(h.counts()).toMatchObject({ creatorRefused: 0, poolWithoutMigrateLine: 1 });
+    h.stream.logWindowStats();
     expect(alert).not.toHaveBeenCalled();
   });
 
@@ -303,20 +317,21 @@ describe('the creator check', () => {
     expect(h.counts()).toMatchObject({ creatorRefused: 1 });
   });
 
-  it('alerts once per hour however many are refused, and again in the next hour', async () => {
+  it('one alert per hour however many are refused, with the count, and none for an hour without refusals', async () => {
     const alert = jest.fn();
     const h = harness({ alert });
     await h.deliver(withOtherCreator('pool-migratev2-v0'));
     await h.deliver(withOtherCreator('pool-migratev2-v1'));
-    expect(h.counts().creatorRefused).toBe(2);
-    expect(alert).toHaveBeenCalledTimes(1);
-
-    (logger.error as jest.Mock).mockClear();
     h.stream.logWindowStats();
-    expect(logger.error).toHaveBeenCalledWith('[MigrationStream] Hourly graduation stats', expect.objectContaining({ creatorRefused: 2 }));
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(alert.mock.calls[0][0]).toContain('2 migrate transaction(s)');
     expect(h.counts().creatorRefused).toBe(0);
 
+    h.stream.logWindowStats();
+    expect(alert).toHaveBeenCalledTimes(1);
+
     await h.deliver(withOtherCreator('pool-migratev2-legacy'));
+    h.stream.logWindowStats();
     expect(alert).toHaveBeenCalledTimes(2);
   });
 
@@ -350,6 +365,7 @@ describe('the creator check', () => {
       await jest.advanceTimersByTimeAsync(60 * 60_000);
       expect(lines()).toBe(1);
       await stream.stop();
+      expect(jest.getTimerCount()).toBe(0);
       await jest.advanceTimersByTimeAsync(60 * 60_000);
       expect(lines()).toBe(1);
     } finally {
@@ -392,6 +408,182 @@ describe('liquidity', () => {
     await h.deliver(reply);
     expect(events).toEqual([]);
     expect(h.counts()).toMatchObject({ noVaultBalance: 1, emitted: 0 });
+  });
+});
+
+/** A copy of a creation with a second create_pool, for another mint or for the same one. */
+function withSecondPool(name: string, mint: 'other' | 'same') {
+  const reply = recording(name);
+  const r = reply.result;
+  const first = createPoolOf(r);
+  const loaded = (r.meta.loadedAddresses ??= { writable: [], readonly: [] });
+  // Appended after every other key, so that no existing index moves.
+  const add = (key: string) => { loaded.readonly.push(key); return allKeys(r).length - 1; };
+  const fresh = (seed: number) => Keypair.fromSeed(new Uint8Array(32).fill(seed)).publicKey;
+  const accounts = [...first.accounts];
+  accounts[0] = add(fresh(21).toBase58());
+  if (mint === 'other') {
+    const second = fresh(22);
+    accounts[2] = add(PublicKey.findProgramAddressSync(
+      [Buffer.from('pool-authority'), second.toBuffer()], new PublicKey(PUMP))[0].toBase58());
+    accounts[3] = add(second.toBase58());
+  }
+  accounts[10] = add(fresh(23).toBase58());
+  r.meta.innerInstructions.find((g: any) => g.instructions.includes(first)).instructions.push({ ...first, accounts });
+  r.meta.postTokenBalances.push({ accountIndex: accounts[10], mint: WSOL,
+    uiTokenAmount: { amount: '5000000000', decimals: 9, uiAmount: 5, uiAmountString: '5' } });
+  return { reply, secondMint: fresh(22).toBase58(), secondPool: fresh(21).toBase58() };
+}
+
+describe('two pool creations in one transaction', () => {
+  it('two mints: one graduation each, with its own pool and vault balance', async () => {
+    const { reply, secondMint, secondPool } = withSecondPool('pool-migratev2-v0', 'other');
+    const h = harness();
+    await h.deliver(reply);
+    const first = expected('pool-migratev2-v0');
+    expect(events.map((e) => [e.tokenCA, e.poolAddress])).toEqual([[first.mint, first.pool], [secondMint, secondPool]]);
+    expect(events[1].initialLiquiditySOL).toBe(5);
+    expect(h.counts()).toMatchObject({ emitted: 2, alreadySeen: 0 });
+  });
+
+  it('the same mint twice: one graduation', async () => {
+    const h = harness();
+    await h.deliver(withSecondPool('pool-migratev2-v0', 'same').reply);
+    expect(events).toHaveLength(1);
+    expect(h.counts()).toMatchObject({ emitted: 1, alreadySeen: 1 });
+  });
+});
+
+describe('an instruction that cannot be read', () => {
+  const outside = 200;
+
+  it.each([0, 2, 3, 4, 10])('create_pool account %s points outside the account list: skipped and counted', async (position) => {
+    const reply = recording('pool-migratev2-v0');
+    createPoolOf(reply.result).accounts[position] = outside;
+    const h = harness();
+    await h.deliver(reply);
+    expect(events).toEqual([]);
+    expect(h.counts()).toMatchObject({ parseError: 1, noPoolCreation: 0, creatorRefused: 0, emitted: 0 });
+    expect(logger.warn).toHaveBeenCalledWith('MigrationAccountStream could not read an instruction',
+      expect.objectContaining({ sig: 'sig-1', count: 1 }));
+  });
+
+  it.each([
+    ['its program index points outside the account list', (ix: any) => { ix.programIdIndex = outside; }],
+    ['its data is not base58', (ix: any) => { ix.data = '0OIl'; }],
+  ])('when %s it is skipped and counted', async (_label, damage) => {
+    const reply = recording('pool-migratev2-v0');
+    damage(createPoolOf(reply.result));
+    const h = harness();
+    await h.deliver(reply);
+    expect(events).toEqual([]);
+    expect(h.counts()).toMatchObject({ parseError: 1, noPoolCreation: 0, emitted: 0 });
+  });
+
+  it('a reply without loadedAddresses reports nothing and says why', async () => {
+    const reply = recording('pool-migratev2-v0');
+    const logs = reply.result.meta.logMessages;
+    delete reply.result.meta.loadedAddresses;
+    const h = harness();
+    await h.deliver(reply, { logs });
+    expect(events).toEqual([]);
+    expect(h.counts().parseError).toBeGreaterThan(0);
+    expect(h.counts()).toMatchObject({ noPoolCreation: 0, emitted: 0 });
+  });
+
+  it('does not stop the rest of the transaction from being read', async () => {
+    const reply = recording('pool-migratev2-v0');
+    const group = reply.result.meta.innerInstructions[0].instructions;
+    group.unshift({ ...group[0], programIdIndex: outside });
+    const h = harness();
+    await h.deliver(reply);
+    expect(events).toHaveLength(1);
+    expect(h.counts()).toMatchObject({ parseError: 1, emitted: 1 });
+  });
+});
+
+describe('the hourly line and the alert for hours without a graduation', () => {
+  const line = '[MigrationStream] Hourly graduation stats';
+  const noLine = (reply: any) => ({ logs: reply.result.meta.logMessages.filter((l: string) => l !== V2) });
+  const causes: Array<[string, (h: ReturnType<typeof harness>) => Promise<void>]> = [
+    ['otherQuote', (h) => h.deliver(recording('pool-migratev2-usdc-quote'))],
+    ['noVaultBalance', (h) => {
+      const reply = recording('pool-migratev2-v0');
+      reply.result.meta.postTokenBalances = [];
+      return h.deliver(reply);
+    }],
+    ['poolWithoutMigrateLine', (h) => {
+      const reply = recording('pool-migratev2-v0');
+      return h.deliver(reply, noLine(reply));
+    }],
+  ];
+
+  it.each(causes)('%s in an hour without a graduation is a warning', async (counter, cause) => {
+    const h = harness();
+    await cause(h);
+    h.stream.logWindowStats();
+    expect(logger.warn).toHaveBeenCalledWith(line, expect.objectContaining({ [counter]: 1, emitted: 0 }));
+  });
+
+  it.each(causes)('%s in an hour with a graduation stays at info level', async (counter, cause) => {
+    const h = harness();
+    await h.deliver(recording('pool-migratev2-legacy'));
+    await cause(h);
+    h.stream.logWindowStats();
+    expect(logger.info).toHaveBeenCalledWith(line, expect.objectContaining({ [counter]: 1, emitted: 1 }));
+    expect(logger.warn).not.toHaveBeenCalledWith(line, expect.anything());
+  });
+
+  it('an unreadable instruction is a warning even in an hour with a graduation', async () => {
+    const h = harness();
+    await h.deliver(recording('pool-migratev2-legacy'));
+    const reply = recording('pool-migratev2-v0');
+    createPoolOf(reply.result).data = '0OIl';
+    await h.deliver(reply);
+    h.stream.logWindowStats();
+    expect(logger.warn).toHaveBeenCalledWith(line, expect.objectContaining({ parseError: 1, emitted: 1 }));
+  });
+
+  const hours = (h: ReturnType<typeof harness>, n: number) => { for (let i = 0; i < n; i++) h.stream.logWindowStats(); };
+
+  it.each([
+    ['repeat calls', (h: ReturnType<typeof harness>) => h.deliver(recording('repeat-migratev2-v0'))],
+    ['filtered transactions', (h: ReturnType<typeof harness>) => {
+      const reply = recording('pool-migratev2-v0');
+      return h.deliver(reply, noLine(reply));
+    }],
+  ])('three hours with only %s raise one alert, and another each hour after', async (_label, input) => {
+    const alert = jest.fn();
+    const h = harness({ alert });
+    await input(h);
+    hours(h, 2);
+    expect(alert).not.toHaveBeenCalled();
+    hours(h, 1);
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(alert.mock.calls[0][0]).toContain('no graduation for 3 hours');
+    hours(h, 1);
+    expect(alert).toHaveBeenCalledTimes(2);
+  });
+
+  it('a graduation starts the count again', async () => {
+    const alert = jest.fn();
+    const h = harness({ alert });
+    await h.deliver(recording('repeat-migratev2-v0'));
+    hours(h, 2);
+    await h.deliver(recording('pool-migratev2-v0'));
+    hours(h, 1);
+    await h.deliver(recording('repeat-migratev2-v0'));
+    hours(h, 2);
+    expect(alert).not.toHaveBeenCalled();
+    hours(h, 1);
+    expect(alert).toHaveBeenCalledTimes(1);
+  });
+
+  it('hours in which nothing arrived do not raise it', async () => {
+    const alert = jest.fn();
+    const h = harness({ alert });
+    hours(h, 6);
+    expect(alert).not.toHaveBeenCalled();
   });
 });
 
