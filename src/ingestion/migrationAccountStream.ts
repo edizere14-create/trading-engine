@@ -12,9 +12,9 @@ export { WRAPPED_SOL } from './pumpMigration';
 const MIGRATION_ACCOUNT = new PublicKey('39azUYFWPz3VHgKCf3VChUwbpURdCHRxjWVowf5jUJjg');
 const SIG_DEDUP_TTL_MS   = 5_000;
 const STATS_INTERVAL_MS  = 60 * 60_000;
-// Hours in a row without a graduation, while transactions still arrive, before an alert. The longest gap
-// between pool creations in a 14-hour sample was under 17 minutes.
-const NO_GRADUATION_ALERT_HOURS = 3;
+// Hours in a row without a graduation before an alert. In the seven days to 2026-12-23 graduations were
+// never more than 19 minutes apart.
+const NO_GRADUATION_ALERT_HOURS = 2;
 
 const HEALTH_CHECK_INTERVAL_MS  = 30_000;
 const RECONNECT_BASE_DELAY_MS   = 2_000;
@@ -48,6 +48,9 @@ const newCounts = () => ({
   emitted: 0,
 });
 
+/** Hours in a row without a graduation, and what arrived during them. */
+const newQuiet = () => ({ hours: 0, emptyHours: 0, filtered: 0, noPoolCreation: 0, fetchError: 0, fetchNull: 0 });
+
 export interface MigrationStreamOptions {
   /** Where reported mints are kept across restarts. Without it they are kept in memory only. */
   seenMintsFile?: string;
@@ -70,8 +73,7 @@ export class MigrationAccountStream {
   private countsSinceMs = Date.now();
   private alertedThisWindow = new Set<string>();
   private lastRefused: (MigrationReading['refused'][number] & { signature: string }) | null = null;
-  /** Hours in a row without a graduation, and what arrived during them. */
-  private quiet = { hours: 0, filtered: 0, noPoolCreation: 0 };
+  private quiet = newQuiet();
   private statsInterval: ReturnType<typeof setInterval> | null = null;
 
   private healthInterval: ReturnType<typeof setInterval> | null = null;
@@ -311,7 +313,8 @@ export class MigrationAccountStream {
     const line = '[MigrationStream] Hourly graduation stats';
     const data = { windowMinutes: Math.round((Date.now() - this.countsSinceMs) / 60_000), ...this.counts };
     const c = this.counts;
-    const lostAll = c.emitted === 0 && (c.poolWithoutMigrateLine > 0 || c.otherQuote > 0 || c.noVaultBalance > 0);
+    const lostAll = c.emitted === 0 &&
+      (c.poolWithoutMigrateLine + c.otherQuote + c.noVaultBalance + c.fetchError + c.fetchNull) > 0;
     if (c.creatorRefused > 0 || c.storeFailed > 0) logger.error(line, data);
     else if (c.parseError > 0 || lostAll) logger.warn(line, data);
     else logger.info(line, data);
@@ -338,21 +341,35 @@ export class MigrationAccountStream {
       `Last one:\nSignature: ${signature}\nMint: ${tokenCA}\nCreator: ${creator}\nExpected: ${expected}`);
   }
 
-  /** A change in pump's programs would look like silence: nothing reported while transactions keep arriving. */
+  /**
+   * A dead subscription, a change in pump's programs or failing reads would all look like a market with no
+   * graduations. After a few such hours, raise it and say which it resembles.
+   */
   private alertOnNoGraduations(): void {
-    const { emitted, filtered, noPoolCreation } = this.counts;
+    const { emitted, logs, filtered, noPoolCreation, fetchError, fetchNull } = this.counts;
     if (emitted > 0) {
-      this.quiet = { hours: 0, filtered: 0, noPoolCreation: 0 };
+      this.quiet = newQuiet();
       return;
     }
-    this.quiet.hours++;
-    this.quiet.filtered += filtered;
-    this.quiet.noPoolCreation += noPoolCreation;
-    if (this.quiet.hours < NO_GRADUATION_ALERT_HOURS || this.quiet.filtered + this.quiet.noPoolCreation === 0) return;
-    this.raise('silence',
-      `MigrationAccountStream: no graduation for ${this.quiet.hours} hours, although transactions are arriving ` +
-      `(without a migrate line: ${this.quiet.filtered}, without a pool creation: ${this.quiet.noPoolCreation}). ` +
-      'Pump may have changed its programs.');
+    const quiet = this.quiet;
+    quiet.hours++;
+    quiet.emptyHours = logs === 0 ? quiet.emptyHours + 1 : 0;
+    quiet.filtered += filtered;
+    quiet.noPoolCreation += noPoolCreation;
+    quiet.fetchError += fetchError;
+    quiet.fetchNull += fetchNull;
+
+    if (quiet.emptyHours >= NO_GRADUATION_ALERT_HOURS) {
+      this.raise('dead',
+        `MigrationAccountStream: nothing received from the migration account for ${quiet.emptyHours} hours. ` +
+        'The subscription may be dead.');
+    } else if (quiet.hours >= NO_GRADUATION_ALERT_HOURS) {
+      this.raise('silence',
+        `MigrationAccountStream: no graduation for ${quiet.hours} hours, although transactions have arrived ` +
+        `(without a migrate line: ${quiet.filtered}, without a pool creation: ${quiet.noPoolCreation}, ` +
+        `failed reads: ${quiet.fetchError}, empty reads: ${quiet.fetchNull}). ` +
+        'Pump may have changed its programs, or the RPC is not serving the reads.');
+    }
   }
 
   // ── HEALTH CHECK & RECONNECT ───────────────────────────────────────────────

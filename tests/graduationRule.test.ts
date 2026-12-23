@@ -320,19 +320,23 @@ describe('the creator check', () => {
   it('one alert per hour however many are refused, with the count, and none for an hour without refusals', async () => {
     const alert = jest.fn();
     const h = harness({ alert });
+    const creatorAlerts = () => alert.mock.calls.map((c) => c[0]).filter((m: string) => m.includes('pool-authority'));
     await h.deliver(withOtherCreator('pool-migratev2-v0'));
     await h.deliver(withOtherCreator('pool-migratev2-v1'));
     h.stream.logWindowStats();
-    expect(alert).toHaveBeenCalledTimes(1);
-    expect(alert.mock.calls[0][0]).toContain('2 migrate transaction(s)');
+    expect(creatorAlerts()).toHaveLength(1);
+    expect(creatorAlerts()[0]).toContain('2 migrate transaction(s)');
     expect(h.counts().creatorRefused).toBe(0);
 
     h.stream.logWindowStats();
-    expect(alert).toHaveBeenCalledTimes(1);
+    expect(creatorAlerts()).toHaveLength(1);
 
     await h.deliver(withOtherCreator('pool-migratev2-legacy'));
     h.stream.logWindowStats();
-    expect(alert).toHaveBeenCalledTimes(2);
+    expect(creatorAlerts()).toHaveLength(2);
+    // Hours two and three without a graduation also raised the alert for that, which is separate
+    expect(alert).toHaveBeenCalledTimes(4);
+    expect(alert.mock.calls[3][0]).toContain('no graduation for 3 hours');
   });
 
   it('a quiet hour logs the counters at info level, each hour on its own', async () => {
@@ -516,6 +520,16 @@ describe('the hourly line and the alert for hours without a graduation', () => {
       const reply = recording('pool-migratev2-v0');
       return h.deliver(reply, noLine(reply));
     }],
+    ['fetchError', (h) => {
+      // The RPC refuses the version, so the read throws
+      const reply = recording('pool-migratev2-v1');
+      reply.result.version = 2;
+      return h.deliver(reply);
+    }],
+    ['fetchNull', (h) => {
+      const reply = recording('pool-migratev2-v0');
+      return h.deliver({ ...reply, result: null }, { logs: reply.result.meta.logMessages, err: null });
+    }],
   ];
 
   it.each(causes)('%s in an hour without a graduation is a warning', async (counter, cause) => {
@@ -547,20 +561,22 @@ describe('the hourly line and the alert for hours without a graduation', () => {
   const hours = (h: ReturnType<typeof harness>, n: number) => { for (let i = 0; i < n; i++) h.stream.logWindowStats(); };
 
   it.each([
-    ['repeat calls', (h: ReturnType<typeof harness>) => h.deliver(recording('repeat-migratev2-v0'))],
+    ['repeat calls', (h: ReturnType<typeof harness>) => h.deliver(recording('repeat-migratev2-v0')),
+      'without a migrate line: 0, without a pool creation: 1'],
     ['filtered transactions', (h: ReturnType<typeof harness>) => {
       const reply = recording('pool-migratev2-v0');
       return h.deliver(reply, noLine(reply));
-    }],
-  ])('three hours with only %s raise one alert, and another each hour after', async (_label, input) => {
+    }, 'without a migrate line: 1, without a pool creation: 0'],
+  ])('two hours with only %s raise one alert, and another each hour after', async (_label, input, counted) => {
     const alert = jest.fn();
     const h = harness({ alert });
     await input(h);
-    hours(h, 2);
+    hours(h, 1);
     expect(alert).not.toHaveBeenCalled();
     hours(h, 1);
     expect(alert).toHaveBeenCalledTimes(1);
-    expect(alert.mock.calls[0][0]).toContain('no graduation for 3 hours');
+    expect(alert.mock.calls[0][0]).toContain('no graduation for 2 hours');
+    expect(alert.mock.calls[0][0]).toContain(counted);
     hours(h, 1);
     expect(alert).toHaveBeenCalledTimes(2);
   });
@@ -569,21 +585,63 @@ describe('the hourly line and the alert for hours without a graduation', () => {
     const alert = jest.fn();
     const h = harness({ alert });
     await h.deliver(recording('repeat-migratev2-v0'));
-    hours(h, 2);
+    hours(h, 1);
     await h.deliver(recording('pool-migratev2-v0'));
     hours(h, 1);
     await h.deliver(recording('repeat-migratev2-v0'));
-    hours(h, 2);
+    hours(h, 1);
     expect(alert).not.toHaveBeenCalled();
     hours(h, 1);
     expect(alert).toHaveBeenCalledTimes(1);
   });
 
-  it('hours in which nothing arrived do not raise it', async () => {
+  it.each(causes.filter(([counter]) => counter.startsWith('fetch')))(
+    'two hours in which every read ends in %s raise the alert, which counts them', async (counter, cause) => {
+      const alert = jest.fn();
+      const h = harness({ alert });
+      for (let i = 0; i < 2; i++) { await cause(h); hours(h, 1); }
+      expect(alert).toHaveBeenCalledTimes(1);
+      expect(alert.mock.calls[0][0]).toContain(
+        counter === 'fetchError' ? 'failed reads: 2, empty reads: 0' : 'failed reads: 0, empty reads: 2');
+    });
+
+  it('two hours in which only failed transactions arrived raise it too', async () => {
     const alert = jest.fn();
     const h = harness({ alert });
-    hours(h, 6);
+    await h.deliver(recording('pool-migratev2-v0'), { err: { InstructionError: [0, 'x'] } });
+    hours(h, 2);
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(alert.mock.calls[0][0]).toContain('no graduation for 2 hours');
+  });
+
+  it('two hours in which nothing arrived raise the dead-subscription alert, and another each hour after', () => {
+    const alert = jest.fn();
+    const h = harness({ alert });
+    hours(h, 1);
     expect(alert).not.toHaveBeenCalled();
+    hours(h, 1);
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(alert.mock.calls[0][0]).toContain('nothing received from the migration account for 2 hours');
+    hours(h, 1);
+    expect(alert).toHaveBeenCalledTimes(2);
+    expect(alert.mock.calls[1][0]).toContain('for 3 hours');
+  });
+
+  it('one transaction, even a failed one, starts the count of empty hours again', async () => {
+    const alert = jest.fn();
+    const h = harness({ alert });
+    await h.deliver(recording('pool-migratev2-v0'));
+    hours(h, 1); // the hour with the graduation
+    hours(h, 1);
+    await h.deliver(recording('pool-migratev2-legacy'), { err: { InstructionError: [0, 'x'] } });
+    hours(h, 1);
+    // Two hours without a graduation, one of them with traffic: the other alert
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(alert.mock.calls[0][0]).toContain('no graduation for 2 hours');
+    expect(alert.mock.calls[0][0]).not.toContain('nothing received');
+    // The next empty hour is the first of a new run, not the second of the old one
+    hours(h, 1);
+    expect(alert.mock.calls[1][0]).toContain('no graduation for 3 hours');
   });
 });
 
