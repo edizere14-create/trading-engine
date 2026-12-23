@@ -710,7 +710,7 @@ describe('a read that comes back empty', () => {
     expect(events).toEqual([]);
     expect(h.counts()).toMatchObject({ fetches: 1, emptyRecovered: 0, fetchNull: 1 });
     expect(logger.warn).toHaveBeenCalledWith('MigrationAccountStream getTransaction returned nothing, also on retry',
-      { sig: signature });
+      { sig: signature, secondRead: 'empty' });
   });
 
   it('a second read that fails is counted as a failed read', async () => {
@@ -722,15 +722,29 @@ describe('a read that comes back empty', () => {
       { sig: signature, err: 'rate limited' });
   });
 
-  it('a second read with no answer is given up 2.5 s after the first came back empty', async () => {
+  it('a second read with no answer is given up after half a second, one second in all', async () => {
     const read = jest.fn().mockResolvedValueOnce(null).mockImplementationOnce(never);
     const { h, done } = deliverTo(read);
-    await jest.advanceTimersByTimeAsync(2_499);
+    await jest.advanceTimersByTimeAsync(999);
     expect(done()).toBe(false);
     await jest.advanceTimersByTimeAsync(1);
     expect(done()).toBe(true);
     expect(h.counts()).toMatchObject({ fetchNull: 1 });
+    expect(logger.warn).toHaveBeenCalledWith('MigrationAccountStream getTransaction returned nothing, also on retry',
+      { sig: signature, secondRead: 'no answer in time' });
     expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    [499, 1, { emptyRecovered: 1, fetchNull: 0 }],
+    [501, 0, { emptyRecovered: 0, fetchNull: 1 }],
+  ])('a second read that answers after %i ms gives %i graduations', async (ms, graduations, counts) => {
+    const read = jest.fn().mockResolvedValueOnce(null)
+      .mockImplementationOnce(() => new Promise((resolve) => { setTimeout(() => resolve(tx), ms); }));
+    const { h } = deliverTo(read);
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(events).toHaveLength(graduations);
+    expect(h.counts()).toMatchObject(counts);
   });
 
   it('a first read that fails is not retried', async () => {

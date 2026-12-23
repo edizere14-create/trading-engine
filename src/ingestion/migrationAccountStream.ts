@@ -16,10 +16,10 @@ const STATS_INTERVAL_MS  = 60 * 60_000;
 // never more than 19 minutes apart.
 const NO_GRADUATION_ALERT_HOURS = 2;
 
-// A transaction read that comes back empty is tried once more: the wait before it, and the longest the wait and
-// the second read may take together.
+// A transaction read that comes back empty is tried once more: the wait before it, and the longest the second
+// read may take.
 const EMPTY_READ_RETRY_DELAY_MS = 500;
-const EMPTY_READ_RETRY_LIMIT_MS = 2_500;
+const EMPTY_READ_RETRY_CAP_MS   = 500;
 
 const HEALTH_CHECK_INTERVAL_MS  = 30_000;
 const RECONNECT_BASE_DELAY_MS   = 2_000;
@@ -299,29 +299,28 @@ export class MigrationAccountStream {
    * is active by then. Null if that is empty too, takes too long, or the stream has stopped.
    */
   private async readAgain(signature: string): Promise<VersionedTransactionResponse | null> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const limit = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), EMPTY_READ_RETRY_LIMIT_MS); });
-    const attempt = async () => {
-      await new Promise((resolve) => setTimeout(resolve, EMPTY_READ_RETRY_DELAY_MS));
-      return this.isStopped ? null : this.readTransaction(signature);
-    };
+    await new Promise((resolve) => setTimeout(resolve, EMPTY_READ_RETRY_DELAY_MS));
+    if (this.isStopped) return null;
 
-    let tx: VersionedTransactionResponse | null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cap = new Promise<'late'>((resolve) => { timer = setTimeout(() => resolve('late'), EMPTY_READ_RETRY_CAP_MS); });
+    let answer: VersionedTransactionResponse | null | 'late';
     try {
-      tx = await Promise.race([attempt(), limit]);
+      answer = await Promise.race([this.readTransaction(signature), cap]);
     } finally {
       clearTimeout(timer);
     }
     if (this.isStopped) return null;
 
-    if (tx) {
+    if (answer && answer !== 'late') {
       this.counts.emptyRecovered++;
       logger.info('MigrationAccountStream transaction read on retry', { sig: signature });
-    } else {
-      this.counts.fetchNull++;
-      logger.warn('MigrationAccountStream getTransaction returned nothing, also on retry', { sig: signature });
+      return answer;
     }
-    return tx;
+    this.counts.fetchNull++;
+    logger.warn('MigrationAccountStream getTransaction returned nothing, also on retry',
+      { sig: signature, secondRead: answer === 'late' ? 'no answer in time' : 'empty' });
+    return null;
   }
 
   private countReading(reading: MigrationReading, signature: string): void {
