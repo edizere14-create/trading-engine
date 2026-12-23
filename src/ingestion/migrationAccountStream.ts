@@ -46,6 +46,7 @@ const newCounts = () => ({
   alreadySeen: 0,
   storeFailed: 0,
   emitted: 0,
+  emitError: 0,              // of those: a listener threw
 });
 
 /** Hours in a row without a graduation, and what arrived during them. */
@@ -264,7 +265,17 @@ export class MigrationAccountStream {
       }
 
       this.counts.emitted++;
-      bus.emit('pool:graduated', event);
+      try {
+        bus.emit('pool:graduated', event);
+      } catch (err) {
+        // The mint is already recorded, so it is not reported again. Carry on with the other pools.
+        this.counts.emitError++;
+        logger.error('MigrationAccountStream: a listener failed on a graduation', {
+          sig: logs.signature,
+          tokenCA: event.tokenCA,
+          err: err instanceof Error ? err.message : String(err),
+        });
+      }
       logger.info('PumpSwap graduation detected', {
         tokenCA:            event.tokenCA,
         poolAddress:        event.poolAddress,
@@ -315,7 +326,7 @@ export class MigrationAccountStream {
     const c = this.counts;
     const lostAll = c.emitted === 0 &&
       (c.poolWithoutMigrateLine + c.otherQuote + c.noVaultBalance + c.fetchError + c.fetchNull) > 0;
-    if (c.creatorRefused > 0 || c.storeFailed > 0) logger.error(line, data);
+    if (c.creatorRefused > 0 || c.storeFailed > 0 || c.emitError > 0) logger.error(line, data);
     else if (c.parseError > 0 || lostAll) logger.warn(line, data);
     else logger.info(line, data);
 

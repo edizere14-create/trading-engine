@@ -450,6 +450,27 @@ describe('two pool creations in one transaction', () => {
     expect(h.counts()).toMatchObject({ emitted: 2, alreadySeen: 0 });
   });
 
+  it('a listener that throws on one pool does not stop the next, and is counted', async () => {
+    const { reply, secondMint } = withSecondPool('pool-migratev2-v0', 'other');
+    const { mint } = expected('pool-migratev2-v0');
+    const failing = jest.fn().mockImplementationOnce(() => { throw new Error('listener down'); });
+    bus.on('pool:graduated', failing);
+    try {
+      const h = harness();
+      await h.deliver(reply);
+      expect(failing).toHaveBeenCalledTimes(2);
+      expect(events.map((e) => e.tokenCA)).toEqual([mint, secondMint]);
+      expect(h.counts()).toMatchObject({ emitted: 2, emitError: 1 });
+      expect(logger.error).toHaveBeenCalledWith('MigrationAccountStream: a listener failed on a graduation',
+        { sig: 'sig-1', tokenCA: mint, err: 'listener down' });
+      h.stream.logWindowStats();
+      expect(logger.error).toHaveBeenCalledWith('[MigrationStream] Hourly graduation stats',
+        expect.objectContaining({ emitError: 1 }));
+    } finally {
+      bus.off('pool:graduated', failing);
+    }
+  });
+
   it('the same mint twice: one graduation', async () => {
     const h = harness();
     await h.deliver(withSecondPool('pool-migratev2-v0', 'same').reply);
