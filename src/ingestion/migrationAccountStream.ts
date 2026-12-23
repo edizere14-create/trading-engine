@@ -16,6 +16,11 @@ const STATS_INTERVAL_MS  = 60 * 60_000;
 // never more than 19 minutes apart.
 const NO_GRADUATION_ALERT_HOURS = 2;
 
+// A transaction read that comes back empty is tried once more: the wait before it, and the longest the wait and
+// the second read may take together.
+const EMPTY_READ_RETRY_DELAY_MS = 500;
+const EMPTY_READ_RETRY_LIMIT_MS = 2_500;
+
 const HEALTH_CHECK_INTERVAL_MS  = 30_000;
 const RECONNECT_BASE_DELAY_MS   = 2_000;
 const RECONNECT_MAX_DELAY_MS    = 60_000;
@@ -37,7 +42,8 @@ const newCounts = () => ({
   poolWithoutMigrateLine: 0, // of those: PumpSwap logged a new pool
   fetches: 0,
   fetchError: 0,
-  fetchNull: 0,
+  fetchNull: 0,              // empty, also on the retry
+  emptyRecovered: 0,         // empty, then read on the retry
   noPoolCreation: 0,         // a migrate line but no create_pool: a repeat call
   creatorRefused: 0,         // create_pool by someone other than pump's pool-authority; expected 0
   parseError: 0,             // instructions that could not be read
@@ -229,10 +235,8 @@ export class MigrationAccountStream {
     let tx: VersionedTransactionResponse | null = null;
     this.counts.fetches++;
     try {
-      tx = await this.activeConnection.getTransaction(logs.signature, {
-        maxSupportedTransactionVersion: 1,
-        commitment: 'confirmed',
-      });
+      tx = await this.readTransaction(logs.signature);
+      if (!tx) tx = await this.readAgain(logs.signature);
     } catch (err) {
       this.counts.fetchError++;
       logger.warn('MigrationAccountStream getTransaction failed', {
@@ -242,10 +246,7 @@ export class MigrationAccountStream {
       return;
     }
 
-    if (!tx) {
-      this.counts.fetchNull++;
-      return;
-    }
+    if (!tx) return;
 
     const reading = readMigration(tx);
     this.countReading(reading, logs.signature);
@@ -284,6 +285,43 @@ export class MigrationAccountStream {
         slot:               event.slot,
       });
     }
+  }
+
+  private readTransaction(signature: string): Promise<VersionedTransactionResponse | null> {
+    return this.activeConnection.getTransaction(signature, {
+      maxSupportedTransactionVersion: 1,
+      commitment: 'confirmed',
+    });
+  }
+
+  /**
+   * An empty read loses the graduation, if there was one. Wait briefly and read once more, on whichever RPC
+   * is active by then. Null if that is empty too, takes too long, or the stream has stopped.
+   */
+  private async readAgain(signature: string): Promise<VersionedTransactionResponse | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), EMPTY_READ_RETRY_LIMIT_MS); });
+    const attempt = async () => {
+      await new Promise((resolve) => setTimeout(resolve, EMPTY_READ_RETRY_DELAY_MS));
+      return this.isStopped ? null : this.readTransaction(signature);
+    };
+
+    let tx: VersionedTransactionResponse | null;
+    try {
+      tx = await Promise.race([attempt(), limit]);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (this.isStopped) return null;
+
+    if (tx) {
+      this.counts.emptyRecovered++;
+      logger.info('MigrationAccountStream transaction read on retry', { sig: signature });
+    } else {
+      this.counts.fetchNull++;
+      logger.warn('MigrationAccountStream getTransaction returned nothing, also on retry', { sig: signature });
+    }
+    return tx;
   }
 
   private countReading(reading: MigrationReading, signature: string): void {

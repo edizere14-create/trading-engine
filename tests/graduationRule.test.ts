@@ -666,6 +666,104 @@ describe('the hourly line and the alert for hours without a graduation', () => {
   });
 });
 
+describe('a read that comes back empty', () => {
+  const signature = 'sig-empty';
+  const never = () => new Promise<never>(() => {});
+  let reply: any;
+  let tx: any;
+
+  beforeAll(async () => {
+    reply = recording('pool-migratev2-v0');
+    tx = await rpc(reply).getTransaction('x', { maxSupportedTransactionVersion: 1 });
+  });
+  beforeEach(() => { jest.useFakeTimers(); });
+  afterEach(() => { jest.useRealTimers(); });
+
+  /** Deliver the recording to a stream whose reads are answered by `read`. */
+  function deliverTo(read: jest.Mock) {
+    const h = harness();
+    h.stream.activeConnection = { getTransaction: read };
+    let done = false;
+    void h.deliver(reply, { signature }).then(() => { done = true; });
+    return { h, done: () => done };
+  }
+
+  it('is read once more after half a second, and the graduation is reported', async () => {
+    const read = jest.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(tx);
+    const { h } = deliverTo(read);
+    await jest.advanceTimersByTimeAsync(499);
+    expect(read).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(read.mock.calls[1]).toEqual(read.mock.calls[0]);
+    expect(events).toHaveLength(1);
+    expect(h.counts()).toMatchObject({ fetches: 1, emptyRecovered: 1, fetchNull: 0, emitted: 1 });
+    expect(logger.info).toHaveBeenCalledWith('MigrationAccountStream transaction read on retry', { sig: signature });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('empty twice: two reads and no more, and the signature is logged', async () => {
+    const read = jest.fn().mockResolvedValue(null);
+    const { h } = deliverTo(read);
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(events).toEqual([]);
+    expect(h.counts()).toMatchObject({ fetches: 1, emptyRecovered: 0, fetchNull: 1 });
+    expect(logger.warn).toHaveBeenCalledWith('MigrationAccountStream getTransaction returned nothing, also on retry',
+      { sig: signature });
+  });
+
+  it('a second read that fails is counted as a failed read', async () => {
+    const read = jest.fn().mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('rate limited'));
+    const { h } = deliverTo(read);
+    await jest.advanceTimersByTimeAsync(500);
+    expect(h.counts()).toMatchObject({ fetchError: 1, fetchNull: 0, emptyRecovered: 0 });
+    expect(logger.warn).toHaveBeenCalledWith('MigrationAccountStream getTransaction failed',
+      { sig: signature, err: 'rate limited' });
+  });
+
+  it('a second read with no answer is given up 2.5 s after the first came back empty', async () => {
+    const read = jest.fn().mockResolvedValueOnce(null).mockImplementationOnce(never);
+    const { h, done } = deliverTo(read);
+    await jest.advanceTimersByTimeAsync(2_499);
+    expect(done()).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(done()).toBe(true);
+    expect(h.counts()).toMatchObject({ fetchNull: 1 });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('a first read that fails is not retried', async () => {
+    const read = jest.fn().mockRejectedValue(new Error('down'));
+    const { h } = deliverTo(read);
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(h.counts()).toMatchObject({ fetchError: 1, fetchNull: 0 });
+  });
+
+  it('is not read again once the stream has stopped', async () => {
+    const read = jest.fn().mockResolvedValueOnce(null).mockResolvedValue(tx);
+    const { h } = deliverTo(read);
+    await h.stream.stop();
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([]);
+  });
+
+  it('a second read that answers after the stream stopped is not reported', async () => {
+    let answer: (value: unknown) => void = () => {};
+    const read = jest.fn().mockResolvedValueOnce(null)
+      .mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    const { h, done } = deliverTo(read);
+    await jest.advanceTimersByTimeAsync(500);
+    await h.stream.stop();
+    answer(tx);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(done()).toBe(true);
+    expect(events).toEqual([]);
+  });
+});
+
 describe('one graduation per mint, across restarts', () => {
   it('a second delivery of the same mint is dropped, however much later', async () => {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
