@@ -53,10 +53,32 @@ globalThis.fetch = async (input, init) => {
   });
 };
 
+// Say when the engine learns from a closed position, so that the test can tell which closes it learns from.
+let watching = false;
+function watchLearning() {
+  if (watching) return;
+  watching = true;
+  for (const [file, name, method] of [
+    ['ml/onlineLearner', 'OnlineLearner', 'update'],
+    ['intelligence/smartMoneyTracker', 'SmartMoneyTracker', 'updateWalletPerformance'],
+  ]) {
+    const proto = require(path.resolve(__dirname, '../../src', file))[name].prototype;
+    const real = proto[method];
+    proto[method] = function (...args) {
+      process.stdout.write(`RELEASE_LEARNED ${name}\n`);
+      return real.apply(this, args);
+    };
+  }
+}
+
 // The test hands the engine a tracked wallet's buy or another source's trade signal, or lets the held quote go, over the IPC channel.
 process.on('message', (m) => {
   if (m.release) return release();
   const { bus } = require(path.resolve(__dirname, '../../src/core/eventBus'));
+  if (m.close) {
+    watchLearning();
+    return bus.emit('position:closed', { ...m.close, entryTimestamp: new Date() });
+  }
   if (m.signal) return bus.emit('trade:signal', { ...m.signal, timestamp: new Date() });
   bus.emit('swap:detected', { ...m, timestamp: new Date() });
 });

@@ -45,7 +45,7 @@ import { TokenSafetyChecker } from './safety/tokenSafetyChecker';
 import { GraduationHandler } from './safety/graduationHandler';
 import { passesLiquidityFloor } from './safety/phaseA';
 import { estimateDrainExitPrice } from './position/drainExit';
-import { resolveExitMode } from './position/exitMode';
+import { isForcedClose, resolveExitMode } from './position/exitMode';
 import { createTokenMetadataResolver } from './safety/tokenMetadataResolver';
 
 // ── ADVANCED ENGINE IMPORTS ───────────────────────────────
@@ -1801,8 +1801,12 @@ async function boot(): Promise<void> {
       }
     }
 
+    // A forced close says nothing about the wallets or signals behind it, so nothing is promoted or trained on it.
+    // The risk counters above still count it.
+    const forced = isForcedClose(resolveExitMode(position.exitReason), position.entryPriceSOL);
+
     // Update smart money wallet performance tracking
-    if (smartMoneyTracker && position.sourceWallets.length > 0) {
+    if (!forced && smartMoneyTracker && position.sourceWallets.length > 0) {
       const won = position.outcome === 'WIN';
       const multiple = position.realizedMultiple ?? 1;
       for (const wallet of position.sourceWallets) {
@@ -1972,7 +1976,7 @@ async function boot(): Promise<void> {
       paperGate.addTrade(tradeRecord);
 
       // ── ML FEEDBACK LOOP: update model with trade outcome ──
-      if (onlineLearner && !position.isProbe) {
+      if (onlineLearner && !forced && !position.isProbe) {
         const mlMarketSnapshot = marketEngine.getSnapshot();
         const mlSurvival = survivalEngine!.getSnapshot();
         if (mlMarketSnapshot) {

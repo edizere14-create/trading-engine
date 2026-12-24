@@ -3,6 +3,7 @@ import path from 'path';
 import { TradeRecord, PaperGateStatus, EdgeName } from '../core/types';
 import { logger } from '../core/logger';
 import { isProbeTrade } from '../risk/probePolicy';
+import { isForcedClose } from '../position/exitMode';
 import { evaluateWinProbability, MIN_BUCKET_TRADES } from './wpMetrics';
 
 export interface PaperTradeSummary {
@@ -91,8 +92,26 @@ export class PaperTradeGate {
     });
   }
 
+  /**
+   * The gate has to pass twice: on every completed trade, and again without the forced closes. Requiring
+   * both means that leaving forced closes out can never make it easier to pass. The figures are for every
+   * completed trade.
+   */
   getStatus(): PaperGateStatus {
     const completed = this.countable();
+    const status = this.evaluate(completed);
+    const chosen = completed.filter((t) => !isForcedClose(t.exitMode, t.entryPriceLamports));
+    const forced = completed.length - chosen.length;
+    if (forced === 0) return status;
+
+    const blockedReasons = [
+      ...status.blockedReasons,
+      ...this.evaluate(chosen).blockedReasons.map((r) => `Without the ${forced} forced close(s): ${r}`),
+    ];
+    return { ...status, gateUnlocked: blockedReasons.length === 0, blockedReasons };
+  }
+
+  private evaluate(completed: TradeRecord[]): PaperGateStatus {
     const wins = completed.filter((t) => t.outcome === 'WIN').length;
     const actualWinRate = completed.length > 0 ? wins / completed.length : 0;
     const predictedWinRate =

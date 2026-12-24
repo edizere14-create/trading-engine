@@ -23,6 +23,15 @@ export const EXIT_REASON_PREFIXES: Record<string, ExitMode> = {
   CURVE_SAFETY_EXIT: 'CURVE_SAFETY_EXIT',
 };
 
+/**
+ * A close the strategy did not choose, or one with no price behind it: an EMERGENCY, STALE_EXIT or UNKNOWN
+ * close (see core/types.ts), or any close of a position that never had a price, which records a placeholder
+ * 0.7x. Its result is not evidence about the strategy.
+ */
+export function isForcedClose(exitMode: ExitMode | undefined, entryPrice: number | bigint | string | undefined): boolean {
+  return exitMode === 'EMERGENCY' || exitMode === 'STALE_EXIT' || exitMode === 'UNKNOWN' || Number(entryPrice) === 0;
+}
+
 /** The exit mode for a PositionManager exit reason, or UNKNOWN when nothing matches. */
 export function resolveExitMode(exitReason: string | undefined): ExitMode {
   if (!exitReason) return 'UNKNOWN';

@@ -2,7 +2,7 @@
  * Release check, end to end: a graduation the gate refuses opens no position and builds no order, and a tracked
  * wallet's later buy of it opens none either. The same buy is refused while the gate is still deciding. Boots the real
  * src/index.ts in paper mode against a stand-in RPC; no outside connection. A passing control in the same process
- * shows the refusals are not the pipeline being broken.
+ * shows the refusals are not the pipeline being broken. Last, that nothing learns from a forced close.
  *
  * Part of `npm test`; on its own: npx jest tests/release-check
  */
@@ -294,4 +294,26 @@ describe('a refused graduation', () => {
     expect(rpc.calls.filter((c) => /simulate|send|Bundle/i.test(c.method))).toEqual([]);
     expect(output).not.toMatch(/RELEASE_HTTP \S*(\/swap\/v1\/swap|jito|bundles)/);
   }, 90_000);
+
+  it('trains nothing and promotes no wallet on a forced close', async () => {
+    const recorded = () => output.split('\n').filter((l) => l.includes('PAPER TRADES:')).length;
+    const learned = () => (output.match(/RELEASE_LEARNED \w+/g) ?? []).map((l) => l.split(' ')[1]).sort();
+    let n = 0;
+    /** Hand the engine a closed position and return what learned from it. */
+    const close = async (exitReason: string, entryPriceSOL: number) => {
+      const [trades, before] = [recorded(), learned().length];
+      child.send({ close: {
+        id: `closed-${++n}`, mode: 'PAPER', tokenCA: key(9), exitReason, entryPriceSOL, lastPriceSOL: entryPriceSOL,
+        sizeUSD: 50, realizedMultiple: 1.5, realizedPnLSOL: 0.1, outcome: 'WIN', stopLossPct: 0.4, maxHoldMs: 180_000,
+        sourceWallets: [key(7)],
+      } });
+      await until(`record of ${exitReason}`, () => recorded() > trades, 10_000);
+      return learned().slice(before);
+    };
+    expect(await close('EMERGENCY: halt', 4e-7)).toEqual([]);
+    expect(await close('STALE_EXIT (no price data for 61s)', 4e-7)).toEqual([]);
+    expect(await close('MAX_HOLD (held 181s)', 0)).toEqual([]);
+    // The control: a close the strategy chose is learned from by both.
+    expect(await close('TRAILING_STOP (peak 2.00x)', 4e-7)).toEqual(['OnlineLearner', 'SmartMoneyTracker']);
+  }, 60_000);
 });
