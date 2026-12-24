@@ -40,12 +40,19 @@ import { runSafetyPipeline, SafetyPipelineResult } from './orchestrator';
 
 export class GraduationHandler {
   private listener?: (event: PumpSwapGraduationEvent) => void;
+  // Migrated mints the pipeline has not passed: still being checked, refused, or errored.
+  private readonly notPassed = new Set<string>();
 
   constructor(
     private tokenSafetyChecker: TokenSafetyChecker,
     private antifragile?: AntifragileEngine,
     private metadataResolver?: TokenMetadataResolver,
   ) {}
+
+  /** True while a migrated mint has not passed; the trade handler refuses every signal for it. */
+  holds(tokenCA: string): boolean {
+    return this.notPassed.has(tokenCA);
+  }
 
   start(): void {
     if (this.listener) return; // idempotent
@@ -71,6 +78,7 @@ export class GraduationHandler {
    * to avoid EventEmitter async-listener timing fragility.
    */
   async handle(event: PumpSwapGraduationEvent): Promise<void> {
+    this.notPassed.add(event.tokenCA); // before the first await
     try {
       // Pre-resolve token name for Phase A scammyName check.
       // resolveName returns string | null | undefined; we coerce null
@@ -113,6 +121,7 @@ export class GraduationHandler {
       }
 
       const signal = synthesizeSignalFromGraduation(event);
+      this.notPassed.delete(event.tokenCA);
       bus.emit('trade:signal', signal);
       logger.info('Graduation safety check PASSED -> trade:signal', {
         tokenCA: event.tokenCA,

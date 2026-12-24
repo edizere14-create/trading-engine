@@ -275,4 +275,70 @@ describe('GraduationHandler', () => {
       expect(blockedEvents).toHaveLength(0);
     });
   });
+
+  describe('holding a mint until it passes', () => {
+    const passed = {
+      passed: true,
+      phaseA: { passed: true, trace: {}, durationMs: 1 },
+      trace: {},
+      durationMs: 10,
+    };
+
+    it('holds nothing it has not seen', () => {
+      expect(new GraduationHandler(mockTokenSafetyChecker).holds(baseEvent.tokenCA)).toBe(false);
+    });
+
+    it('holds from the moment the event arrives, before any lookup returns', () => {
+      const resolver = {
+        resolveName: jest.fn().mockReturnValue(new Promise(() => {})),
+      } as unknown as TokenMetadataResolver;
+      const handler = new GraduationHandler(mockTokenSafetyChecker, undefined, resolver);
+
+      void handler.handle(baseEvent);
+
+      expect(handler.holds(baseEvent.tokenCA)).toBe(true);
+    });
+
+    it('holds while the check is still running, and has let go when the signal is emitted', async () => {
+      let finish!: (r: typeof passed) => void;
+      mockedRunSafetyPipeline.mockReturnValueOnce(new Promise((r) => (finish = r)));
+      const handler = new GraduationHandler(mockTokenSafetyChecker);
+      let heldAtSignal: boolean | undefined;
+      const atSignal = () => (heldAtSignal = handler.holds(baseEvent.tokenCA));
+      bus.on('trade:signal', atSignal);
+
+      const running = handler.handle(baseEvent);
+      expect(handler.holds(baseEvent.tokenCA)).toBe(true);
+      finish(passed);
+      await running;
+      bus.off('trade:signal', atSignal);
+
+      expect(heldAtSignal).toBe(false);
+      expect(handler.holds(baseEvent.tokenCA)).toBe(false);
+    });
+
+    it('keeps holding a refused mint', async () => {
+      mockedRunSafetyPipeline.mockResolvedValueOnce({
+        passed: false,
+        failedPhase: 'A',
+        phaseA: { passed: false, failedCheck: 'scammyName', trace: {}, durationMs: 1 },
+        trace: {},
+        durationMs: 1,
+      });
+      const handler = new GraduationHandler(mockTokenSafetyChecker);
+
+      await handler.handle(baseEvent);
+
+      expect(handler.holds(baseEvent.tokenCA)).toBe(true);
+    });
+
+    it('keeps holding a mint whose check errored', async () => {
+      mockedRunSafetyPipeline.mockRejectedValueOnce(new Error('pipeline boom'));
+      const handler = new GraduationHandler(mockTokenSafetyChecker);
+
+      await handler.handle(baseEvent);
+
+      expect(handler.holds(baseEvent.tokenCA)).toBe(true);
+    });
+  });
 });

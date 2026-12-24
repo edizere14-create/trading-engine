@@ -1350,6 +1350,16 @@ async function boot(): Promise<void> {
       }
     }
 
+    // A migrated mint that has not passed the graduation check is not bought, whatever raised the
+    // signal. Read after the last await above, so a migration seen in the meantime counts.
+    if (graduationHandler?.holds(signal.tokenCA)) {
+      logger.info('Trade BLOCKED — graduation check not passed', {
+        tokenCA: signal.tokenCA,
+        source: signal.source,
+      });
+      return;
+    }
+
     if (!cfg.isPaperMode) {
       if (!executionEngine || !executionWallet) {
         bumpGateBlockReason('executionUnavailable');
